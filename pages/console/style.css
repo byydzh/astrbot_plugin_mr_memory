@@ -329,6 +329,9 @@ code {
   flex-direction: column;
   gap: 13px;
 }
+.ws-scroll > * {
+  flex-shrink: 0;
+}
 
 /* ==========================================================================
    BUTTONS & INPUTS
