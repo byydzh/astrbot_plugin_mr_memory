@@ -14,7 +14,45 @@ from mr_memory.network import writer, recall
 from mr_memory.network.storage import SCHEMA
 from mr_memory.network.storage import opened
 from mr_memory.network.projection import full
+from mr_memory.network.raw_recall import current_pictures, original_image
 from tests import seed_legacy_scope
+
+
+def test_exact_witness_without_embedding_opens_image_and_exchange(tmp_path):
+    store = Store(tmp_path / "scope.db", "test:GroupMessage:one")
+    photo = tmp_path / "media_image_capture.png"
+    photo.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+    def post(number, text, *, sender="alice", content=None, reply=None):
+        return store.append_message(dict(platform_id="test", group_id="one", sender_id=sender,
+            sender_name=sender, sent_at=number, message_id=str(number), plain_text=text,
+            content=content or [], reply_to=reply))
+    try:
+        photo_id = post(100, "", content=[{"type":"image", "path":str(photo)}])["id"]
+        anchor = post(101, "昨天说的 XY-42 有结果了", content=[{"type":"reply","content":[{"type":"image"}]}])["id"]
+        post(102, "xy-42 别人的独立记录", sender="bob")
+        response = post(130, "看过这张图了", sender="bob", reply="101")["id"]
+        post(150, "XY-42 已撤回")
+        store.db.execute("UPDATE messages SET is_deleted=1 WHERE sent_at=150")
+        current = post(200, "我的 XY-42 去哪了")["id"]
+        post(201, "xy-42 后来的讨论")
+        cutoff = (200,current)
+        result = recall.lookup(store, {"queries":["xy-42","另一个词"], "people":["u0001"]}, [], "", cutoff)["raw"]
+        assert result["matches"] == {"xy-42":[f"E|message:{anchor}"], "另一个词":[]}
+        rows = {r["id"]:r for r in result["exchange"]}
+        assert rows[f"E|message:{photo_id}"]["media"] == ["image"]
+        assert rows[f"E|message:{anchor}"]["media"] == ["quoted_image"]
+        assert rows[f"E|message:{response}"]["name"] == "bob"
+        assert all(r["at"]<200 for r in rows.values())
+        assert original_image(store,f"E|message:{photo_id}",cutoff,tmp_path).startswith("data:image/png;")
+        quote = [{"type":"reply", "content":[{"type":"image","path":str(photo)}]}]
+        pixels = current_pictures(quote, tmp_path)
+        assert pixels[0]["text"] == "本轮引用消息附图"
+        assert pixels[1]["image_url"]["url"] == original_image(store,f"E|message:{photo_id}",cutoff,tmp_path)
+        assert original_image(store,f"E|message:{photo_id}",cutoff,tmp_path/"other") is None
+        store.db.execute("INSERT INTO withdrawn VALUES(?)",(f"E|message:{photo_id}",))
+        assert original_image(store,f"E|message:{photo_id}",cutoff,tmp_path) is None
+    finally:
+        store.close()
 
 
 def test_catchup_bridge_uses_witness_dates_and_releases_retired_support(tmp_path):
