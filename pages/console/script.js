@@ -1462,24 +1462,11 @@ function renderNetworkHero(counts) {
       tilesEl.append(tile);
     }
   } else {
-    if (badge) badge.textContent = "LEGACY";
-    $("hero-engine-label").textContent = "标准记忆存储模式";
-    $("hero-title").textContent = "记忆条目概览";
-    const total = (counts?.episodes || 0) + (counts?.semantics || 0) + (counts?.associations || 0);
-    $("hero-total-nodes").textContent = number(total);
-    $("hero-total-edges").textContent = number(counts?.associations || 0);
-    $("hero-watermark").textContent = "—";
-    for (const [cls, title, val, sub] of [
-      ["r-m", "共同经历", counts?.episodes || 0, "保留的情节记忆"],
-      ["r-s", "人物与事实", counts?.semantics || 0, "当前有效的语义记忆"],
-      ["r-k", "语义连接", counts?.associations || 0, "仍可用于搜索的关联"],
-      ["r-e", "原始消息", counts?.messages || 0, "完整归档群聊原文"],
-    ]) {
-      const tile = button("", () => switchTab(cls === "r-e" ? "messages" : "memory"), `region-tile ${cls}`);
-      const head = el("div", null, "rt-head");
-      head.append(el("span", title), el("span", "→"));
-      tile.append(head, el("strong", number(val)), el("small", sub));
-      tilesEl.append(tile);
+    if (badge) badge.textContent = "待迁移";
+    $("hero-engine-label").textContent = "旧群库 · 记忆网络待迁移";
+    $("hero-title").textContent = net?.reason || "请先将本群历史迁入 Plan D，再使用群聊记忆";
+    for (const id of ["hero-total-nodes", "hero-total-edges", "hero-watermark", "nav-badge-nodes"]) {
+      $(id).textContent = "—";
     }
   }
 }

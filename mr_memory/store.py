@@ -148,6 +148,17 @@ def _serialized(method):
 
 
 class Store:
+    MIGRATION_REQUIRED = "该群旧记忆网络已停用，请先按本群历史迁入 Plan D 四区网络。"
+
+    @property
+    def is_group_memory(self):
+        # Eidolon uses JSON tuples which can contain a group UMO inside them.
+        return not self.umo.startswith("[") and self.umo.split(":", 2)[1:2] == ["GroupMessage"]
+
+    def require_network(self):
+        if not self.network_enabled:
+            raise ValueError(self.MIGRATION_REQUIRED)
+
     def __init__(self, path: str | Path, umo: str):
         self._lock = RLock()
         self._read_gate = asyncio.Lock()
@@ -171,6 +182,7 @@ class Store:
         parts = self.umo.split(":")
         new_group = not self.db.execute("""SELECT 1 WHERE EXISTS (SELECT 1 FROM scope_meta)
             OR EXISTS (SELECT 1 FROM messages) OR EXISTS (SELECT 1 FROM sqlite_master WHERE name='mr_memory_objects')""").fetchone()
+        new_group = new_group and self.is_group_memory
         if new_group:
             from .network.storage import SCHEMA as network_schema
             self.db.executescript(network_schema)
@@ -1298,7 +1310,7 @@ class Store:
     @_serialized
     def pending_embeddings(self, model_id, limit=16):
         with self.db:
-            rows = self._rows("""SELECT m.kind,m.id FROM mr_memory_objects m WHERE m.umo=? AND m.status='ACTIVE'
+            rows = [] if self.network_enabled else self._rows("""SELECT m.kind,m.id FROM mr_memory_objects m WHERE m.umo=? AND m.status='ACTIVE'
                 AND NOT EXISTS(SELECT 1 FROM memory_embeddings v WHERE v.umo=m.umo AND v.owner_type=m.kind AND v.owner_key=CAST(m.id AS TEXT) AND v.model=?)
                 AND NOT EXISTS(SELECT 1 FROM mr_index_pending q WHERE q.umo=m.umo AND q.owner_type=m.kind AND q.owner_key=CAST(m.id AS TEXT))
                 ORDER BY m.updated_at DESC,m.kind,m.id LIMIT ?""", (self.umo, model_id, _limit(limit)))
@@ -1321,7 +1333,9 @@ class Store:
                         "mode", "kind", "speaker", "character", "addressed_to", "forwarding") if key in context})
                 self.db.execute("INSERT OR IGNORE INTO mr_index_pending VALUES(?,'message',?,?,?)",
                                 (self.umo, str(row["id"]), text, int(time.time())))
-        return self._rows("SELECT owner_type,owner_key,text,updated_at FROM mr_index_pending WHERE umo=? ORDER BY updated_at DESC,owner_type,owner_key LIMIT ?", (self.umo, _limit(limit)))
+        owner_filter = " AND owner_type='message'" if self.network_enabled else ""
+        return self._rows("SELECT owner_type,owner_key,text,updated_at FROM mr_index_pending WHERE umo=?" + owner_filter +
+                          " ORDER BY updated_at DESC,owner_type,owner_key LIMIT ?", (self.umo, _limit(limit)))
 
     @_serialized
     def save_embedding(self, doc: dict, model_id: str, vector: Iterable[float]) -> bool:

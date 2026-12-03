@@ -652,10 +652,10 @@ def estimate_learning_input(messages: list, working: dict, *, task: dict | None 
     return _estimate_input_tokens(input_bytes, tokens, size, previous.get("input_tokens_per_byte", 0.0) or input_tokens_per_byte)
 
 
-class MemoryAgent:
+class ModelSession:
     def __init__(self, provider, store, embedder=None, timeout_seconds=20,
                  max_turns=4, max_output_tokens=1200, thinking_mode="disabled", advanced=False):
-        # Eidolon selects the basic agent explicitly. Only that mode ships now.
+        # The optional advanced keyword is retained for independent callers.
         self.provider, self.store, self.embedder = provider, store, embedder
         self.timeout_seconds = max(0.01, float(timeout_seconds))
         self.max_turns = None if max_turns is None else max(1, int(max_turns))
@@ -714,6 +714,14 @@ class MemoryAgent:
         return await generate(self.provider, messages, system_prompt, tools,
                               limit=self.max_output_tokens if max_output_tokens is None else max_output_tokens,
                               thinking=self.thinking_mode, choice=tool_choice, json_output=response_format is not None)
+
+
+class MemoryAgent(ModelSession):
+    """External consumers own their own stores. MR group chat uses Plan D."""
+
+    def _require_external_scope(self):
+        if getattr(self.store, "is_group_memory", False):
+            raise ValueError("MR 群聊已停用旧记忆引擎，请使用 Plan D 四区网络")
 
     @staticmethod
     def _arguments(name, arguments):
@@ -789,6 +797,7 @@ class MemoryAgent:
         return value
 
     async def reconstruct(self, current: dict, recent: list, working: dict):
+        self._require_external_scope()
         started = time.monotonic()
         result = ReconstructionResult()
         cutoff = int(current.get("sent_at") or time.time())
@@ -939,6 +948,7 @@ class MemoryAgent:
 
     async def consolidate(self, messages: list, working: dict, *,
                           token_budget: int | None = None, task: dict | None = None, budget_is_batch_share: bool = False):
+        self._require_external_scope()
         started = time.monotonic()
         result = ConsolidationResult()
         previous = _learning_input_state(task)

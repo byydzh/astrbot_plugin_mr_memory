@@ -219,6 +219,10 @@ class Console:
             counts["legacy_counts"]={key:counts[key] for key in ("episodes","semantics","associations")}
             counts.update(episodes=counts["network"]["episodes"],semantics=counts["network"]["semantics"],
                           associations=counts["network"]["semantic_edges"])
+        else:
+            counts["network"] = {"engine": "migration_required", "reason": store.MIGRATION_REQUIRED}
+            counts["legacy_counts"] = {key: counts[key] for key in ("episodes", "semantics", "associations")}
+            counts.update(episodes=0, semantics=0, associations=0)
         state = await asyncio.to_thread(store.load_working_state)
         history = await asyncio.to_thread(store.history_state)
         adapter = self.plugin.context.get_platform_inst(store.umo.split(":", 1)[0])
@@ -256,47 +260,30 @@ class Console:
 
     async def memories(self, scope_id):
         store = await self.get_store(scope_id)
+        store.require_network()
         args = request.query
         query = args.get("query", "")
         kind = args.get("kind", "all")
         region = console_view.region_filter(args.get("region", "all"))
         offset = console_view.integer_param("offset", args.get("offset", 0), 0)
         limit = console_view.integer_param("limit", args.get("limit", 60), 1, 200)
-        legacy_layout = not any(k in args for k in ("region", "offset", "limit"))
-
         def page():
-            total = console_view.item_count(store, kind, query, region) if store.network_enabled else 0
-            rows = (console_view.items(store, kind, query, region=region, offset=offset, limit=limit)
-                    if offset < total else [])
-            more = offset + len(rows) < total
-            if region == "all" and (legacy_layout or not more):
-                # Old clients received two lists of up to 60. V3 pages share a single limit
-                # across the same ordered catalog: first graph addresses, then retained records.
-                room = limit if legacy_layout else limit - len(rows)
-                old = store.search_memories(kind=kind, terms=[query] if query else [],
-                                            limit=room + 1, offset=max(0, offset - total))
-                rows.extend(old[:room])
-                more = more or len(old) > room
-            return {"items": rows, "has_more": more}
+            rows = console_view.items(store, kind, query, region=region, offset=offset, limit=limit)
+            return {"items": rows, "has_more": offset + len(rows) < console_view.item_count(store, kind, query, region)}
 
         return await store.read_async(page)
 
     async def memory(self, scope_id, kind, item_id):
         store = await self.get_store(scope_id)
-        if store.network_enabled and ("|" in item_id or item_id.startswith("graph~")):
-            from .network.console_view import item
-            view = await store.read_async(item,store,item_id)
-            if view is None:raise FileNotFoundError("这条记忆不存在或已失效")
-            return view
-        item = await asyncio.to_thread(store.memory, kind, item_id, include_history=True)
-        if item is None:
-            raise FileNotFoundError("这条记忆不存在或已失效")
-        item["navigation"] = await asyncio.to_thread(store.navigate, ref={"kind": kind, "id": int(item_id)})
-        item["experiences"] = await store.read_async(store.cognition.archived_experiences, ref={"kind": kind, "id": int(item_id)}, limit=5)
-        return item
+        store.require_network()
+        view = await store.read_async(console_view.item, store, str(item_id))
+        if view is None:
+            raise FileNotFoundError("该四区地址不存在或已失效")
+        return view
 
     async def graph(self, scope_id):
         store = await self.get_store(scope_id)
+        store.require_network()
         node = request.query.get("node_id")
         terms = [request.query.get("query")] if request.query.get("query") else []
         addr = request.query.get("id", "")
@@ -306,22 +293,10 @@ class Console:
         view = request.query.get("view", "recent")
         if view not in ("recent", "backbone"):
             raise ValueError("view 须为 recent 或 backbone")
-        if store.network_enabled and not node and (not addr or "|" in addr):
-            return await store.read_async(console_view.graph, store, terms[0] if terms else "", addr or None,
-                                          region=region, kind=kind, view=view, limit=limit)
-        if region != "all":
-            return {"nodes": [], "edges": [], "limit": limit}
-        ref = {"kind": kind, "id": int(addr)} if kind != "all" and addr else None
-        edges = await store.read_async(store.graph, node_id=int(node) if node else None, ref=ref, terms=terms,
-                                       limit=limit, endpoint_kind=kind if not ref else "all", view=view)
-        nodes = {}
-        for edge in edges:
-            for side in ("source", "target"):
-                address = edge[f"{side}_ref"]
-                key = f"{address['kind']}:{address['id']}"
-                nodes[key] = {"key": key, **address, "label": edge[side]}
-                edge[f"{side}_key"] = key
-        return {"nodes": list(nodes.values()), "edges": edges, "limit": limit}
+        if node or (addr and "|" not in addr):
+            raise ValueError("旧网络图地址已停用，请使用四区节点地址")
+        return await store.read_async(console_view.graph, store, terms[0] if terms else "", addr or None,
+                                      region=region, kind=kind, view=view, limit=limit)
 
     async def participants(self, scope_id):
         store = await self.get_store(scope_id)
@@ -394,6 +369,7 @@ class Console:
         allowed = {self.plugin.identities.canonical(umo) for umo in self.plugin.config["allowed_umos"]}
         if allowed and store.umo not in allowed:
             raise ValueError("此群未启用记忆")
+        store.require_network()
         key, created = await asyncio.to_thread(manual_messages.submit, store, await request.json())
         result = await self.manual_receipt(scope_id, key)
         if created and result["trigger"] == "now" and self.plugin.config["subconscious_enabled"]:

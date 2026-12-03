@@ -112,7 +112,7 @@ def test_scope_activity_follows_receiving_endpoint_after_binding(scope, tmp_path
         endpoint.close()
 
 
-def test_memories_pages_include_retained_records_without_overlap(scope):
+def test_memories_pages_expose_only_network_records_without_overlap(scope):
     store, page = scope
     store.db.executescript(SCHEMA)
     store.network_enabled = True
@@ -127,13 +127,12 @@ def test_memories_pages_include_retained_records_without_overlap(scope):
             (umo,kind,id,title,content,created_at,updated_at) VALUES(?,'episode',?,'old','old',1,1)""",
             [(store.umo, i) for i in range(1, 64)])
     old = call(page, "memories")
-    assert len(old["items"]) == 120 and old["has_more"]
-    assert [r["id"] for r in old["items"][60:]] == list(range(63, 3, -1))
+    assert len(old["items"]) == 60 and old["has_more"]
     first = call(page, "memories", region="all", limit="999")
     second = call(page, "memories", region="all", limit="200", offset="200")
     assert first["has_more"] and len(first["items"]) == 200 and not second["has_more"]
     assert [r["id"] for r in first["items"] + second["items"]] == [
-        *(f"M|episode:{i:03}" for i in range(204)), "S|person", "K|rule", *range(63, 0, -1)]
+        *(f"M|episode:{i:03}" for i in range(204)), "S|person", "K|rule"]
     assert call(page, "memories", region="all", offset="269") == {"items": [], "has_more": False}
     assert call(page, "memories", region="S", kind="veto") == {"items": [], "has_more": False}
     assert [r["id"] for r in call(page, "memories", region="M", kind="episode",
@@ -187,19 +186,9 @@ def test_graph_backbone_samples_old_bridges_and_global_hubs(scope):
 
 
 @pytest.mark.parametrize("scope", ["legacy"], indirect=True)
-def test_legacy_graph_filters_before_sampling(scope):
+def test_legacy_graph_cannot_serve_even_an_empty_search(scope):
     store, page = scope
-    jan, jun = 1705276800, 1718409600
-    objects = [("episode", 1, {}, jan), ("node", 2, {}, jun), ("semantic", 3, {}, jun)]
-    for i, (kind, owner) in enumerate([("episode", 1), ("semantic", 3)], start=10):
-        objects.append(("association", i, {"source_ref": {"kind": "node", "id": 2},
-                                           "target_ref": {"kind": kind, "id": owner}}, jun))
-    with store.db:
-        store.db.executemany("""INSERT INTO mr_memory_objects
-            (umo,kind,id,title,content,attributes_json,created_at,updated_at) VALUES(?,?,?,'title','text',?,?,?)""",
-            [(store.umo, k, i, json.dumps(data), stamp, stamp) for k, i, data, stamp in objects])
-    assert [e["id"] for e in call(page, "graph", view="recent", limit="1")["edges"]] == [11]
-    assert [e["id"] for e in call(page, "graph", view="backbone", limit="1")["edges"]] == [10]
-    assert [e["id"] for e in call(page, "graph", kind="episode", limit="1")["edges"]] == [10]
-    assert [e["id"] for e in call(page, "graph", kind="semantic", view="backbone")["edges"]] == [11]
-    assert call(page, "graph", region="M")["edges"] == []
+    assert not store.network_enabled
+    for handler in ("graph", "memories"):
+        with pytest.raises(ValueError, match="迁入 Plan D"):
+            call(page, handler)

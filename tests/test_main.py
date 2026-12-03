@@ -115,34 +115,32 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("E|message:", messages[0]["content"])
             return SimpleNamespace(completion_text="已读到本群原话。", usage={})
 
-        with patch.object(plugin_module.MemoryAgent, "_model_turn", side_effect=model_turn):
+        with patch.object(plugin_module.ModelSession, "_model_turn", side_effect=model_turn):
             request = ProviderRequest(prompt="刚才群里说了什么？")
             await self.plugin.inject_subconscious_memory(current, request)
         self.assertTrue(any("已读到本群原话。" in part.text for part in request.extra_user_content_parts))
 
-    async def test_hook_delivers_background_without_forking_graph_understanding(self):
+    async def test_retired_group_fails_before_provider_or_injection(self):
         seed_previous_group(self.plugin)
         current = event()
-        current.bot = SimpleNamespace(get_group_member_list=AsyncMock(return_value=[]))
         store = await self.plugin.store_for(current)
-        correction = "原图属于乙；甲是上一张图，作者在消息17纠正过。"
-        saved = store.save_memories([{"kind": "understanding", "content": correction}], mark_processed=False)[0]
-        replies = [
-            ReconstructionResult(background="本轮理解了作者纠正。", status="completed"),
-            ReconstructionResult(background="这轮只调整另一张图的颜色。", status="completed"),
-            ReconstructionResult(background="这轮背景可用，但没有返回新笔记。", status="completed"),
-        ]
-        memory_agent = SimpleNamespace(reconstruct=AsyncMock(side_effect=replies))
-        with patch.object(self.plugin, "agent", return_value=memory_agent):
-            for _ in replies:
-                request = ProviderRequest(prompt="合成问题")
-                await self.plugin.inject_subconscious_memory(current, request)
-                injected = next(p.text for p in request.extra_user_content_parts if p.text.startswith("<mr_group_context>"))
-                self.assertNotIn(correction, injected)
-        for call in memory_agent.reconstruct.call_args_list[1:]:
-            self.assertNotIn("working_memory", call.args[2])
-        self.assertNotIn("working_memory", store.load_working_state())
-        self.assertEqual(store.memory("understanding", saved["id"])["content"], correction)
+        request = ProviderRequest(prompt="群里说过什么")
+        with self.assertRaisesRegex(ValueError, "迁入 Plan D"):
+            await self.plugin.inject_subconscious_memory(current, request)
+        with self.assertRaisesRegex(ValueError, "迁入 Plan D"):
+            await self.plugin.consolidate(store, force=True)
+        self.context.get_provider_by_id.assert_not_called()
+        self.assertFalse(request.extra_user_content_parts)
+        self.assertEqual(store.recent_runs()[0]["status"], "error")
+        self.assertFalse(hasattr(plugin_module.ModelSession, "reconstruct"))
+        from astrbot_plugin_mr_memory.mr_memory.agent import MemoryAgent
+        retired = MemoryAgent(None, store)
+        with self.assertRaisesRegex(ValueError, "已停用旧记忆引擎"):
+            await retired.reconstruct({}, [], {})
+        with self.assertRaisesRegex(ValueError, "已停用旧记忆引擎"):
+            await retired.consolidate([], {})
+        with self.assertRaisesRegex(ValueError, "迁入 Plan D"):
+            await self.plugin.bind_scope(None, store)
 
     async def test_user_generation_tools_and_sent_output_survive_store_reopen(self):
         current = event()
@@ -211,7 +209,6 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.context.get_provider_by_id.assert_not_called()
 
     async def test_hot_reload_waits_for_memory_search_before_closing_its_store(self):
-        seed_previous_group(self.plugin)
         current = event()
         current.send = AsyncMock()
         current.bot = SimpleNamespace(get_group_member_list=AsyncMock(return_value=[]))
@@ -226,7 +223,7 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                    elapsed_ms=12, usage={}, tool_calls=[])
 
         request = ProviderRequest(prompt="合成问题")
-        with patch.object(self.plugin, "agent", return_value=SimpleNamespace(reconstruct=reconstruct)):
+        with patch("astrbot_plugin_mr_memory.mr_memory.network.recall.reconstruct", side_effect=reconstruct):
             search = asyncio.create_task(self.plugin.inject_subconscious_memory(current, request))
             await entered.wait()
             unloading = asyncio.create_task(self.plugin.terminate())

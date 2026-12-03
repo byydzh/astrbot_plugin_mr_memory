@@ -16,7 +16,7 @@
 
 MR Memory 按群保存聊天原文。群友提起旧事时，记忆模型可以查原话、找相关经历，把有用的背景交给 AstrBot 原有的主回复模型。
 
-新群从第一条采集的发言开始建立 **Plan D 四区网络**。原话先进入 E 区，后续整理由此生成人物理解、经历与边界。打开「认知总览」可查看群库使用的引擎：新群和已迁入四区的群显示 `PLAN D`，升级前已有的基础库继续使用 `LEGACY`。
+新群从第一条采集的发言开始建立 **Plan D 四区网络**。原话先进入 E 区，后续整理由此生成人物理解、经历与边界。打开「认知总览」可查看群库使用的引擎：新群和已迁入四区的群显示 `PLAN D`，已有的基础库显示「待迁移」。原话和历史账本可查看，召回、整理和图谱查询会报迁移错误。请先用该群自己的历史补建四区，再接续旧库。
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/byydzh/astrbot_plugin_mr_memory/main/assets/console-star-map.png" alt="合成示例：四区星图中一条跨月手冲咖啡记忆及其修订记录" width="100%" />
@@ -151,7 +151,7 @@ flowchart LR
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `embedding_enabled` | `true` | 启用语义向量。基础库关闭后仍可按原文、成员或关系查询；四区库的前台回忆和后台整理均要求开启 |
+| `embedding_enabled` | `true` | 启用语义向量。四区库的前台回忆和后台整理均要求开启 |
 | `embedding_provider_id` | `""` | 留空由 MR 独立加载；填写共享本地向量插件 Provider ID 后复用同一模型实例 |
 | `embedding_model_name` | `"BAAI/bge-small-zh-v1.5"` | 本地 Sentence Transformers 向量模型名称 |
 | `embedding_query_prompt_name` | `"auto"` | 查询提示名；`auto` 会为 Harrier 自动选择 `web_search_query`，其余模型不附加提示 |
@@ -170,7 +170,7 @@ flowchart LR
 
 ### 支持的模型协议
 
-选择支持**原生函数调用**的回忆模型。基础库的后台整理也使用函数工具，四区库的两阶段整理则要求模型返回可解析的 JSON。前后台可分别选择使用以下协议的 AstrBot 提供商：
+选择支持**原生函数调用**的回忆模型。四区网络的两阶段整理要求模型返回可解析的 JSON。前后台可分别选择使用以下协议的 AstrBot 提供商：
 
 - **OpenAI Chat Completions**
 - **OpenAI Responses**
@@ -207,7 +207,7 @@ flowchart LR
 
 - **输入语境**：在事件上写入 `event._mr_input_context` 字典，可包含 `version=1`、`producer`、`mode` 及适用的 `speaker`、`addressed_to`、`session_id`、`turn_id`、`utterance_id` 等字段。若在采集后补充，先确认事件提供了 `_mr_update_input_context` 回调，再调用并等待其完成。
 - **输出语境**：在发送作用域内设置 `event._mr_output_context`，发送结束后恢复。
-- MR 将该字典作为 `message_context` 段保存在原消息内容中，平台账号仍是发送者。在基础图里回查原话时，可以同时看到生产方提供的语境。四区整理读取正文、作者、角色、时间、提及和引用，当前不会把第三方语境字典完整送入整理模型。
+- MR 将该字典作为 `message_context` 段保存在原消息内容中，平台账号仍是发送者。在原话详情里可以查看生产方提供的语境。四区整理读取正文、作者、角色、时间、提及和引用，当前不会把第三方语境字典完整送入整理模型。
 
 </details>
 

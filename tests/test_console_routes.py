@@ -8,7 +8,6 @@ from astrbot.api.star import Context
 from astrbot_plugin_mr_memory import main
 from astrbot_plugin_mr_memory.mr_memory import console
 from tests.test_main import event
-from tests import seed_legacy_scope
 from tests.test_platform_migration import message
 
 
@@ -44,8 +43,6 @@ async def exercise_routes(root):
 
     def seed(umo, uid):
         scope_id = hashlib.sha256(umo.encode()).hexdigest()
-        if umo.startswith("old:"):
-            seed_legacy_scope(plugin.scope_dir / (scope_id + ".db"), umo)
         store = main.Store(plugin.scope_dir / (scope_id + ".db"), umo)
         plugin.stores[umo] = store
         plugin.state_locks[umo] = asyncio.Lock()
@@ -55,14 +52,15 @@ async def exercise_routes(root):
     try:
         old, store, row = seed("old:GroupMessage:123", "100")
         new, current, _ = seed("new:GroupMessage:open", "OPEN1")
-        item = store.save_memories([dict(kind="episode", content="共同观星", source_ids=[row["id"]])])[0]
+        with store.db:
+            store.db.execute("INSERT INTO node VALUES('M|episode:1','M','episode','共同观星',100,'[]','ACTIVE',1)")
         rid = store.record_run("foreground", 1, {"status":"completed"})
         assert len((await call("overview"))["scopes"]) == 2
         assert (await call("scope_overview", **old))["counts"]["episodes"] == 1
         assert (await call("runs", **old))["runs"]
         assert (await call("run", run_id=rid, **old))["status"] == "completed"
         assert (await call("memories", **old))["items"]
-        assert (await call("memory", kind="episode", item_id=item["id"], **old))["content"] == "共同观星"
+        assert (await call("memory", kind="episode", item_id="M|episode:1", **old))["summary"] == "共同观星"
         assert "edges" in await call("graph", **old)
         assert (await call("participants", **old))["participants"]
         await call("bind_alias", "POST", {"account_id":"100", "alias":"同窗"}, **old)
@@ -72,18 +70,10 @@ async def exercise_routes(root):
         assert (await call("messages", **old))["messages"][0]["id"] == row["id"]
         assert (await call("message_context", message_id=row["id"], **old))["messages"]
 
-        class Provider:
-            provider_config = {}
-            async def _prepare_chat_payload(self, **kwargs):
-                return {"messages":kwargs["contexts"]}, None
-            async def _query(self, *args, **kwargs):
-                data = {"items":[{"kind":"episode","content":"再次观星","source_ids":[row["id"]]}],
-                        "progress":{"completed_ids":[row["id"]], "checkpoint":"done"}}
-                return SimpleNamespace(completion_text=json.dumps(data), tools_call_name=[], usage={"output":40})
-        # Make the second message available to the actual manual consolidator.
         row = store.append_message(message(store.umo, "100", "同学", "second", 110))
-        host.get_provider_by_id.return_value = Provider()
-        assert (await call("distill", "POST", **old))["written_count"] == 1
+        with patch.object(plugin, "consolidate", new_callable=AsyncMock, return_value={"status":"idle"}) as trigger:
+            assert (await call("distill", "POST", **old))["status"] == "idle"
+            trigger.assert_awaited_once_with(store, force=True)
         assert (await call("reset_conversation", "POST", **old))["preserved_messages"] == 1
         assert (await call("recover_history", "POST", **old))["queued"]
         assert store.umo in plugin.history.requested

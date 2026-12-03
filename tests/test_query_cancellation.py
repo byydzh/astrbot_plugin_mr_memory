@@ -15,7 +15,7 @@ SLOW_SQL = """WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL
 
 class QueryCancellationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.store = Store(":memory:", "test:GroupMessage:42")
+        self.store = Store(":memory:", '["rp","test:GroupMessage:42","contact"]')
         self.started = threading.Event()
         self.finished = threading.Event()
 

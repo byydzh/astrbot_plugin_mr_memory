@@ -20,12 +20,11 @@ from astrbot.core.agent.message import TextPart
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from .mr_memory.agent import MemoryAgent, checkpoint_learning_task, compact_learning_task, estimate_learning_input
+from .mr_memory.agent import ModelSession
 from .mr_memory.embedding import Embedder
 from .mr_memory.shared_embedding import SharedEmbedder
 from .mr_memory.store import Store
 from .mr_memory.settings import normalize_settings
-from .mr_memory.schedule import work_window
 from .mr_memory.console import register_console
 from .mr_memory.trace import RunTrace
 from .mr_memory.request_context import RequestContext
@@ -256,6 +255,7 @@ class MrMemoryPlugin(Star):
                 self.identities.configure(store)
 
     async def bind_scope(self, current, legacy):
+        legacy.require_network()
         async with self.identity_lock, self.open_lock:
             if self.requests or any(lock.locked() for key, lock in self.learning_locks.items()
                                     if key in {current.umo, legacy.umo}):
@@ -273,7 +273,8 @@ class MrMemoryPlugin(Star):
         await self.refresh_identities(current.umo, legacy)
         return {"imported_messages": copied, "message": "已接续旧群记忆。后续消息静默进入同一记忆库，成员名称对照已启用。"}
 
-    def agent(self, store: Store, *, background: bool = False) -> MemoryAgent:
+    def agent(self, store: Store, *, background: bool = False) -> ModelSession:
+        store.require_network()
         provider_id = str(self.config["subconscious_provider_id"])
         if not background:
             provider_id = self.config["local_serving_reader_provider_id"] or provider_id
@@ -283,7 +284,7 @@ class MrMemoryPlugin(Star):
         embedder = self.embedder if self.config["embedding_enabled"] else None
         if background and isinstance(embedder, SharedEmbedder):
             embedder = embedder.background_view()
-        return MemoryAgent(provider, store, embedder,
+        return ModelSession(provider, store, embedder,
                            timeout_seconds=float(self.config["maintenance_llm_timeout_seconds"] if background
                                                  else self.config["local_serving_timeout_seconds"]),
                            max_turns=None if background else int(self.config["max_loop_steps"]),
@@ -496,6 +497,7 @@ class MrMemoryPlugin(Star):
         await trace.start()
         prepared = False
         try:
+            store.require_network()
             await trace.emit("input", "准备当前问题与群聊上下文", status="running", operation_id="prepare")
             recorded = await asyncio.to_thread(store.append_message, current) if self.config["capture_enabled"] else {}
             if "id" in recorded:
@@ -549,11 +551,8 @@ class MrMemoryPlugin(Star):
             model_current = {key: value for key, value in current.items()
                              if key not in ('astrbot_runtime', 'clock', 'participants', 'roster_fetched_at')}
             model_current['request_context'] = view
-            if store.network_enabled:
-                from .mr_memory.network.recall import reconstruct
-                result = await reconstruct(agent,model_current,recent)
-            else:
-                result = await agent.reconstruct(model_current, recent, working)
+            from .mr_memory.network.recall import reconstruct
+            result = await reconstruct(agent, model_current, recent)
             payload.update(asdict(result))
             self.last_result[store.umo] = {"status": result.status, "seconds": result.elapsed_ms / 1000,
                                          "usage": result.usage, "tools": [call["name"] for call in result.tool_calls]}
@@ -601,6 +600,8 @@ class MrMemoryPlugin(Star):
             if not prepared:
                 await trace.emit("input", "准备上下文失败", status="error", detail=str(exc), operation_id="prepare")
             logger.exception("MR: subconscious reconstruction failed")
+            if not store.network_enabled:
+                raise
         finally:
             payload["elapsed_ms"] = (time.perf_counter() - started) * 1000
             await trace.finish(payload)
@@ -665,238 +666,24 @@ class MrMemoryPlugin(Star):
         lock = self.learning_locks.setdefault(store.umo, asyncio.Lock())
         if lock.locked():
             return {"status": "busy", "reason": "此群正在整理记忆"}
+        store.require_network()
         async with lock:
-            if store.network_enabled:
-                from .mr_memory.network.writer import consolidate as consolidate_network
-                from .mr_memory.manual_messages import pending_force
-                force = force or await asyncio.to_thread(pending_force,store)
-                status = await consolidate_network(self,store,force)
-                self.learning_status.setdefault(store.umo,{})[kind] = status
-                return status
-            def report(status, reason, **detail):
-                value = {"status": status, "reason": reason, **detail}
-                self.learning_status.setdefault(store.umo, {})[kind] = value
-                return value
-
-            # Persist the model's already-declared progress even while paid
-            # learning waits for its work window or rolling quota.
-            await asyncio.to_thread(store.select_learning_mode, kind, "basic")
-            task = await asyncio.to_thread(store.resume_learning_task, kind)
-            window = work_window(self.config)
-            if not force and not window["open"]:
-                return report("deferred", "等待服务当地工作时段", **window)
-            state = await asyncio.to_thread(store.load_working_state)
-            used = await asyncio.to_thread(store.usage_total, kind)
-            budget = int(self.config["private_daily_token_budget"])
-            if budget > 0 and used >= budget:
-                return report("budget_exhausted", "滚动24小时额度已用完", used_tokens=used)
-            remaining = budget - used if budget > 0 else None
-            calibration = state.get("learning_input_calibration", {}).get(kind, {})
-            density = (calibration.get("tokens_per_byte", 0.0)
-                       if calibration.get("provider_id") == self.config["subconscious_provider_id"] else 0.0)
-            output_reserve = min(int(self.config["distillation_max_output_tokens"]),
-                int(calibration.get("output_tokens", 0))) if density else 0
-            if task is not None and output_reserve:
-                task["continuation"]["output_token_reserve"] = max(output_reserve,
-                    task.get("continuation", {}).get("output_token_reserve", 0))
-            maximum = int(self.config["distillation_max_messages"])
-            resuming = task is not None
-            repair_drafts = await asyncio.to_thread(store.pending_learning_batch, kind) if task is None else {}
-            if repair_drafts and state.get("background_next_work", "messages") == "messages":
-                pending = await asyncio.to_thread(store.pending_status)
-                messages_due = pending["count"] > 0 and (force
-                    or pending["count"] >= self.config["auto_distillation_min_pending"]
-                    or (pending["oldest_at"] is not None
-                        and time.time() - pending["oldest_at"] >= self.config["maintenance_interval_seconds"]))
-                if messages_due:
-                    repair_drafts = {}
-            pool = await asyncio.to_thread(store.member_pool, self.config["member_prefix_capacity"])
-            estimate_options = {"member_prefix": pool["prefix"]}
-            if task:
-                messages = await asyncio.to_thread(store.learning_messages, task)
-                done = set(task["completed_ids"])
-                messages = [row for row in messages if row.get("context_only") or row["id"] not in done]
-                working = dict(task["working"])
-                material_done = set(task["material_ids"]) <= set(task["completed_ids"])
-                native = task.get("continuation", {}).get("conversation")
-                if native and (material_done or (task.get("checkpoint") and remaining is not None
-                        and estimate_learning_input(messages, working, task=task, **estimate_options) * 2 > remaining)):
-                    task = checkpoint_learning_task(task)
-                if remaining is not None and estimate_learning_input(messages, working, task=task, **estimate_options) >= remaining:
-                    task = compact_learning_task(task)
-                if not task.get("continuation", {}).get("conversation"):
-                    memories = [await asyncio.to_thread(store.memory, ref["kind"], ref["id"], include_sources=False)
-                                for ref in task["memory_refs"]]
-                    working["saved_memories"] = [row for row in memories if row]
-            elif repair_drafts:
-                source_ids = {int(value) for row in repair_drafts.values()
-                              for item in (row.get("item", {}), row.get("item", {}).get("item", {}))
-                              if isinstance(item, dict) for value in item.get("source_ids", [])}
-                messages = await asyncio.to_thread(store.messages, sorted(source_ids))
-                messages = [{**row, "context_only": True} for row in messages]
-            else:
-                pending = await asyncio.to_thread(store.pending_status)
-                if not force and pending["count"] < self.config["auto_distillation_min_pending"]:
-                    if pending["oldest_at"] is None or time.time() - pending["oldest_at"] < self.config["maintenance_interval_seconds"]:
-                        return report("waiting", "等待积累消息或到达最长等待时间")
-                # Live group experience gets the next batch; idle capacity catches up older history.
-                messages = await asyncio.to_thread(store.pending_messages, maximum, newest=True)
-            if not task:
-                if not messages and not repair_drafts:
-                    return report("idle", "没有待处理互动")
-                working = {}
-                if repair_drafts:
-                    working["write_recovery"] = (
-                        "本轮只恢复 pending_items 中原批次尚未保存的记忆与连接，不重新整理新消息。"
-                        "所附原文用于核对原意，已处理过，不需再次声明材料进度。"
-                        "用 retry 的 pending_id 与 changes 修正保存字段；changes 直接包含记忆字段，不再套 item。"
-                        "旧草稿若嵌套了 item，那是曾未生效的修正内容；核对后将有效修正及原文 source_ids 放回直接字段。"
-                        "连接描述需要查找或建立明确目标，保留原描述的语境与把握，不为消除报错丢弃有用连接。"
-                        "如原草稿确实重复或错误，核对后说明实际处置理由。")
-                    refs = {(ref["kind"], ref["id"]): ref for row in repair_drafts.values()
-                            for ref in row.get("saved_memory_refs", [])}
-                    working["saved_memories"] = await asyncio.to_thread(store.memory_directory, list(refs.values()))
-
-            accounts = {str(row.get("sender_id") or "") for row in messages}
-            for row in messages:
-                accounts.update(str(part.get("account_id") or part.get("sender_id") or "")
-                    for part in row.get("content", []) if part.get("type") in {"mention", "reply"})
-            participants = await asyncio.to_thread(store.members, account_ids=sorted(accounts - {""})) if accounts - {""} else []
-            working.pop("participants", None)
-            working["members"] = member_updates(participants, pool["members"], getattr(store, 'identity_links', {}))
-
-            pending = await asyncio.to_thread(store.pending_status)
-            working["queue"] = {"pending_messages": pending["count"],
-                "this_batch_messages": len([row for row in messages if not row.get("context_only")]),
-                "meaning": "滚动额度由本群所有待整理批次共享，不是本批的目标消耗。当前材料理解并保存后，后续调用会继续其他批次。"}
-
-            # The configured message count is a maximum. Fit whole messages to
-            # the available input/continuation budget; omitted messages remain
-            # queued and can also be opened by the model's context tool.
-            estimate_task = task
-            if task is None and repair_drafts:
-                estimate_task = {"continuation": {"write_state": {"pending_items": repair_drafts}}}
-            estimate = estimate_learning_input(messages, working, task=estimate_task, input_tokens_per_byte=density, **estimate_options)
-            while remaining is not None and (estimate + output_reserve) * 2 > remaining and not (task or {}).get("continuation"):
-                material = [row for row in messages if not row.get("context_only")]
-                if len(material) <= 1:
-                    break
-                context = [row for row in messages if row.get("context_only")]
-                count = max(1, len(material) // 2)
-                messages = context + (material[:count] if task is not None else material[-count:])
-                estimate = estimate_learning_input(messages, working, task=estimate_task, input_tokens_per_byte=density, **estimate_options)
-            working["queue"]["this_batch_messages"] = len([row for row in messages if not row.get("context_only")])
-            required = estimate + 1 if (task or {}).get("continuation") else (estimate + output_reserve) * 2
-            if remaining is not None and required > remaining:
-                return report("budget_wait", "剩余额度不足以读取并保存当前材料，等待滚动额度释放",
-                              used_tokens=used, required_tokens=required)
-
-            if task is None:
-                task = await asyncio.to_thread(store.start_learning_task, kind,
-                    [row["id"] for row in messages if not row.get("context_only")],
-                    [row["id"] for row in messages if row.get("context_only")], working,
-                    pending_ids=list(repair_drafts))
-                if density:
-                    task["continuation"]["input_tokens_per_byte"] = density
-                    task["continuation"]["output_token_reserve"] = output_reserve
-            task = {**task, "offered_ids": [row["id"] for row in messages if not row.get("context_only")]}
-            agent = self.agent(store, background=True)
-            agent.member_prefix = pool["prefix"]
-            allowance = remaining
-            batch_share = False
-            queue_size = working.get("queue", {}).get("pending_messages", 0)
-            batch_size = len(task["offered_ids"])
-            if (remaining is not None and not resuming
-                    and queue_size > batch_size > 0):
-                # Other queued batches also need to read and save. Leave this
-                # batch enough for a read, then its material + comparable search
-                # results and two outputs. A saved unfinished task can resume
-                # against the full remaining allowance.
-                reply_room = min(int(self.config["distillation_max_output_tokens"]), max(2048, output_reserve))
-                read_and_save = 3 * estimate + 2 * reply_room
-                allowance = min(remaining, max(read_and_save, remaining * batch_size // queue_size))
-                batch_share = remaining - allowance >= read_and_save
-            reserved = allowance if allowance is not None else estimate + int(self.config["distillation_max_output_tokens"])
-            started_at = time.time()
-            usage_id = await asyncio.to_thread(store.reserve_usage, kind, reserved, started_at)
-            payload = {"status": "interrupted", "messages": messages, "working": working,
-                       "usage": {}, "usage_estimated": True, "reserved_tokens": reserved,
-                       "material_ids": task["material_ids"], "context_ids": task["context_ids"],
-                       "previous_run_id": task.get("run_id")}
-            trace = RunTrace(store, kind, started_at, {"message_count": len(messages), "status": "running"})
-            await trace.start()
-            try:
-                report("running", "接着上次已保存的进度继续" if resuming else "正在学习本批交流")
-                await trace.emit("input", "继续上次未完成的学习" if resuming else "已选取待整理群聊",
-                                 messages=messages, message_count=len(messages), working=working,
-                                 budget_kind=kind, rolling_budget=budget, used_tokens=used, batch_allowance=allowance,
-                                 previous_run_id=task.get("run_id"), completed_ids=task["completed_ids"],
-                                 checkpoint=task["checkpoint"], memory_refs=task["memory_refs"])
-                agent.trace = trace
-                result = await agent.consolidate(
-                    messages, working, token_budget=allowance, task=task,
-                    budget_is_batch_share=batch_share)
-                observed_density = result.continuation.get("input_tokens_per_byte", 0.0)
-                if observed_density:
-                    await self.update_state(store, {"learning_input_calibration": {
-                        **state.get("learning_input_calibration", {}), kind: {
-                            "provider_id": self.config["subconscious_provider_id"], "tokens_per_byte": observed_density,
-                            "output_tokens": max(output_reserve, result.continuation.get("output_token_reserve", 0))}}})
-                payload.update({key: value for key, value in asdict(result).items() if key != "continuation"},
-                               usage_estimated=bool(result.unknown_usage_calls) or not bool(result.usage))
-                if result.usage and not result.unknown_usage_calls:
-                    await asyncio.to_thread(store.settle_usage, usage_id, sum(result.usage.values()))
-                elif result.model_attempts == 0:
-                    await asyncio.to_thread(store.settle_usage, usage_id, 0)
-                    payload["usage_estimated"] = False
-                # Tool writes and final JSON use the same transactional writer.
-                written = result.written
-                written = list({(row["kind"], row["id"]): row for row in written}.values())
-                payload["written"] = written
-                progress = await asyncio.to_thread(store.learning_task, kind)
-                payload.update({key: progress[key] for key in ("completed_ids", "checkpoint", "memory_refs")})
-                unfinished = set(progress["material_ids"]) - set(progress["completed_ids"])
-                completed = result.status == "completed" and not unfinished
-                await trace.emit("write", "已保存本批学习进度", target="processing_progress",
-                                 completed_ids=progress["completed_ids"], remaining_message_count=len(unfinished),
-                                 checkpoint=progress["checkpoint"], memory_refs=progress["memory_refs"])
-                if written:
-                    await self.update_state(store, {"recent_learning_refs": [
-                        {"kind": item["kind"], "id": item["id"]} for item in written]})
-                if completed:
-                    await self.update_state(store, {"consolidated_at": int(time.time())})
-                    await asyncio.to_thread(store.finish_learning_task, kind)
-                else:
-                    await asyncio.to_thread(store.update_learning_task, kind,
-                        {"continuation": result.continuation, "run_id": trace.id})
-                    payload["status"] = "partial" if result.status == "completed" else result.status
-                    payload["detail"] = result.detail or "本批尚有材料未完成，已保存进度等待续接"
-                payload["written_count"] = len(written)
-                if written and self.config["embedding_enabled"]:
-                    await trace.emit("index", "新记忆已加入本地语义索引队列", status="queued",
-                        memories=[{"kind": row["kind"], "id": row["id"]} for row in written])
-                return report("completed" if completed else payload["status"], (result.detail or "本批材料已完成") if completed else payload["detail"],
-                              written_count=len(written), message_count=len(messages), remaining_message_count=len(unfinished),
-                              pending_draft_count=len(result.continuation.get("write_state", {}).get("pending_items", {})))
-            except asyncio.CancelledError:
-                payload.update(status="cancelled", detail="Plugin unloaded during this call; token reservation retained")
-                raise
-            except Exception as exc:
-                payload.update(status="error", detail=str(exc))
-                raise
-            finally:
-                payload["elapsed_ms"] = (time.time() - started_at) * 1000
-                await trace.finish(payload)
+            from .mr_memory.network.writer import consolidate as consolidate_network
+            from .mr_memory.manual_messages import pending_force
+            force = force or await asyncio.to_thread(pending_force, store)
+            status = await consolidate_network(self, store, force)
+            self.learning_status.setdefault(store.umo, {})[kind] = status
+            return status
 
     async def index_pending(self, store: Store) -> None:
         if not self.config["embedding_enabled"]:
             return
+        store.require_network()
         model = self.embedder.model_id
         docs = await asyncio.to_thread(store.pending_embeddings, model, 16)
         if not docs:
             return
-        if store.network_enabled:
-            await asyncio.to_thread(store.bind_network_space, model, self.embedder.dimensions)
+        await asyncio.to_thread(store.bind_network_space, model, self.embedder.dimensions)
         vectors = await self.embedder.texts([d["text"] for d in docs])
         for doc, vector in zip(docs, vectors, strict=True):
             await asyncio.to_thread(store.save_embedding, doc, model, vector)
@@ -912,13 +699,18 @@ class MrMemoryPlugin(Star):
                 allowed = {self.identities.canonical(umo) for umo in self.config["allowed_umos"]}
                 if allowed and store.umo not in allowed:
                     continue
+                if not store.network_enabled:
+                    status = self.learning_status.setdefault(store.umo, {})
+                    if "background" not in status:
+                        status["background"] = {"status": "error", "reason": store.MIGRATION_REQUIRED}
+                        logger.error("MR: %s (%s)", store.MIGRATION_REQUIRED, store.umo)
+                    continue
                 try:
                     if indexing:
                         await self.index_pending(store)
                     else:
                         from .mr_memory.manual_messages import pending_force
-                        if self.config["auto_distillation_enabled"] or (store.network_enabled and
-                                await asyncio.to_thread(pending_force,store)):
+                        if self.config["auto_distillation_enabled"] or await asyncio.to_thread(pending_force, store):
                             await self.consolidate(store)
                 except asyncio.CancelledError:
                     raise
@@ -977,6 +769,9 @@ class MrMemoryPlugin(Star):
         if not self.allowed(event):
             return
         store = await self.store_for(event)
+        if not store.network_enabled:
+            yield event.plain_result(store.MIGRATION_REQUIRED)
+            return
         last = dict(self.last_result.get(store.umo, {"status": "尚无本次加载后的调用"}))
         for kind, key in (("background", "private_daily_token_budget"), ("feedback", "feedback_daily_token_budget")):
             last[kind + "_tokens_rolling24h"] = await asyncio.to_thread(store.usage_total, kind)
