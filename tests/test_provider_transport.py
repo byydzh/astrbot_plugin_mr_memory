@@ -1,6 +1,5 @@
 """Offline requests through AstrBot and its real SDKs; no credentials or model calls."""
 import asyncio
-import copy
 import json
 import unittest
 from contextlib import ExitStack
@@ -9,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from mr_memory.memory_protocol import _tool_set
-from mr_memory.provider_transport import _gemini_finish, assistant_history, finish_reason, generate
+from mr_memory.provider_transport import assistant_history, finish_reason, generate
 from mr_memory.tool_calls import response_calls
 
 
@@ -49,31 +48,59 @@ class CapabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([b.get("max_completion_tokens") for b in seen], [None, 17, 23])
         self.assertTrue(all("thinking" not in b for b in seen))
 
-    async def test_overlapping_google_finishes_never_change_other_traffic_or_leak_on_cancel(self):
-        class Config(SimpleNamespace):
-            def model_copy(self):
-                return copy.copy(self)
+    async def test_deepseek_reader_can_inherit_or_omit_configured_thinking(self):
         class Provider:
-            async def _prepare_query_config(self, payloads):
-                return Config(tools=["web"], tool_config="auto", response_mime_type=None)
+            provider_config = {"api_base": "https://api.deepseek.com", "custom_extra_body": {"thinking": {"type": "enabled"}}}
+            async def _prepare_chat_payload(self, **kwargs):
+                return {"model": "deepseek", "thinking": {"type": "enabled"}}, []
+            async def _query(self, payload, tools, **kwargs):
+                return payload.get("thinking"), self.provider_config["custom_extra_body"].get("thinking")
         provider = Provider()
-        ready = asyncio.Event()
-        first, second, other = {}, {}, {}
-        async def wait_in_finish():
-            with _gemini_finish(provider, first, True):
-                ready.set()
-                await asyncio.Event().wait()
-        pending = asyncio.create_task(wait_in_finish())
-        await ready.wait()
-        with _gemini_finish(provider, second, False):
-            self.assertEqual((await provider._prepare_query_config(first)).response_mime_type, "application/json")
-            self.assertIsNone((await provider._prepare_query_config(second)).tools)
-            self.assertEqual((await provider._prepare_query_config(other)).tools, ["web"])
+        for mode, expected in (("沿用提供商设置", {"type": "enabled"}), ("由模型决定", None), ("disabled", {"type": "disabled"})):
+            result = await generate(provider, [], "", None, limit=22, thinking=mode)
+            self.assertEqual(result, (expected, expected))
+        self.assertEqual(provider.provider_config["custom_extra_body"]["thinking"], {"type": "enabled"})
+
+    async def test_google_reader_and_learning_are_isolated_from_chat_and_cancel_cleanly(self):
+        class Config(SimpleNamespace):
+            def model_copy(self, *, update):
+                return Config(**(vars(self) | update))
+        base = Config(tools=["web"], tool_config="auto", response_mime_type=None, thinking_config="LOW")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        class Provider:
+            def get_model(self):
+                return "gemini"
+            async def _prepare_conversation(self, payloads):
+                return payloads["messages"]
+            async def _prepare_query_config(self, payloads):
+                return base
+            async def _query(self, payload, tools, **kwargs):
+                if payload["messages"][0]["content"] == "reader":
+                    entered.set()
+                    await release.wait()
+                return await self._prepare_query_config(payload)
+        provider = Provider()
+        pending = asyncio.create_task(generate(provider, [], "reader", None, limit=22, thinking="由模型决定"))
+        await entered.wait()
+        try:
+            learning = await generate(provider, [], "night", None, limit=22, thinking="enabled", choice="none", json_output=True)
+            self.assertEqual((learning.thinking_config, learning.tools, learning.response_mime_type), ("LOW", None, "application/json"))
+            self.assertIs(await provider._prepare_query_config({"messages": ["main chat"]}), base)
+            release.set()
+            reader = await pending
+            self.assertEqual((reader.thinking_config, reader.tools, reader.tool_config), (None, ["web"], "auto"))
+            self.assertEqual(base.thinking_config, "LOW")
+        finally:
             pending.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await pending
-            self.assertIsNone((await provider._prepare_query_config(second)).response_mime_type)
-            self.assertEqual((await provider._prepare_query_config(first)).tools, ["web"])
+            await asyncio.gather(pending, return_exceptions=True)
+        release.clear()
+        entered.clear()
+        pending = asyncio.create_task(generate(provider, [], "reader", None, limit=22, thinking="由模型决定", choice="none"))
+        await entered.wait()
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
         self.assertNotIn("_prepare_query_config", vars(provider))
 
     async def test_public_provider_with_explicit_limits_and_unsupported_provider(self):
@@ -91,7 +118,7 @@ class CapabilityTests(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(find_spec("astrbot"), "requires the AstrBot runtime")
 class NativeTransportTests(unittest.IsolatedAsyncioTestCase):
-    async def exercise(self, provider, exchange):
+    async def exercise(self, provider, exchange, *, thinking="disabled"):
         import httpx
         wire = []
         def mock_send(transport):
@@ -101,7 +128,7 @@ class NativeTransportTests(unittest.IsolatedAsyncioTestCase):
                 return transport.Response(200, json=exchange(len(wire), body), request=request)
             return send
         conversation = [{"role": "user", "content": "fixture JSON"}]
-        options = dict(limit=222, thinking="disabled")
+        options = dict(limit=222, thinking=thinking)
         with ExitStack() as mocks:
             mocks.enter_context(patch.object(httpx.AsyncClient, "send", mock_send(httpx)))
             if find_spec("httpx2"):
@@ -165,6 +192,15 @@ class NativeTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider._prepare_query_config, original)
         if ledger is not None:
             self.assertEqual(ledger.write.call_count, 3)
+
+        reader_wire = await self.exercise(provider, exchange, thinking="由模型决定")
+        for baseline, reader in zip(wire, reader_wire, strict=True):
+            self.assertNotIn("thinkingConfig", reader["generationConfig"])
+            self.assertEqual(reader.get("tools"), baseline.get("tools"))
+            self.assertEqual(reader.get("toolConfig"), baseline.get("toolConfig"))
+        self.assertEqual(reader_wire[-1]["generationConfig"]["responseMimeType"], "application/json")
+        self.assertEqual(provider.provider_config["gm_thinking_config"]["level"], "LOW")
+        self.assertEqual(provider._prepare_query_config, original)
 
     async def test_anthropic_keeps_signatures_budget_and_free_form_writes(self):
         from astrbot.core.provider.sources.anthropic_source import ProviderAnthropic

@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import inspect
 import json
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
@@ -63,30 +63,31 @@ def _contexts(messages, *, anthropic=False):
     return result
 
 
-# Gemini's public text_chat drops per-turn options. Keep the bound instance
-# and its native-tool/usage hooks. Only the exact payload of a finishing MR
-# turn gets a changed config, including when several groups finish concurrently.
+MODEL_DEFAULT_THINKING = "由模型决定"
+
+# Keep AstrBot's bound provider and native-tool hooks. Apply overrides after
+# those hooks build the SDK config, and only for the registered request.
 _gemini_scopes = {}
 
 
 @contextmanager
-def _gemini_finish(provider, payload, json_output):
+def _gemini_request_options(provider, payload, overrides):
+    if not overrides:
+        yield
+        return
     if provider not in _gemini_scopes:
         original = provider._prepare_query_config
         pending = {}
         async def prepare(payloads, *args, **kwargs):
             config = await original(payloads, *args, **kwargs)
-            if id(payloads) in pending:
-                config = config.model_copy()
-                config.tools = config.tool_config = None
-                if pending[id(payloads)]:
-                    config.response_mime_type = "application/json"
+            if changes := pending.get(id(payloads)):
+                return config.model_copy(update=changes)
             return config
         previous = vars(provider).get("_prepare_query_config")
         provider._prepare_query_config = prepare
         _gemini_scopes[provider] = pending, prepare, previous
     pending, prepare, previous = _gemini_scopes[provider]
-    pending[id(payload)] = json_output
+    pending[id(payload)] = overrides
     try:
         yield
     finally:
@@ -100,7 +101,7 @@ def _gemini_finish(provider, payload, json_output):
                     provider._prepare_query_config = previous
 
 
-async def _gemini(provider, messages, prompt, tools, limit, choice, json_output):
+async def _gemini(provider, messages, prompt, tools, limit, thinking, choice, json_output):
     payload = {"model": provider.get_model(), "messages": [{"role": "system", "content": prompt}, *messages],
                "max_tokens": limit}
     if choice:
@@ -112,7 +113,12 @@ async def _gemini(provider, messages, prompt, tools, limit, choice, json_output)
                         for t in tools.tools]
         tools = copy.copy(tools)
         tools.get_func_desc_google_genai_style = lambda: {"function_declarations": declarations}
-    with _gemini_finish(provider, payload, json_output) if choice == "none" else nullcontext():
+    overrides = {"thinking_config": None} if thinking == MODEL_DEFAULT_THINKING else {}
+    if choice == "none":
+        overrides.update(tools=None, tool_config=None)
+        if json_output:
+            overrides["response_mime_type"] = "application/json"
+    with _gemini_request_options(provider, payload, overrides):
         return await provider._query(payload, None if choice == "none" else tools, request_max_retries=1)
 
 
@@ -155,7 +161,11 @@ async def _openai(provider, messages, prompt, tools, limit, thinking, choice, js
         payload.pop(key, None)
     payload[cap] = limit
     if not responses and host == "api.deepseek.com":
-        extra["thinking"] = payload["thinking"] = {"type": thinking}
+        if thinking in ("enabled", "disabled"):
+            extra["thinking"] = payload["thinking"] = {"type": thinking}
+        elif thinking == MODEL_DEFAULT_THINKING:
+            extra.pop("thinking", None)
+            payload.pop("thinking", None)
     if options.get("omit_thinking") or (host == "api.poe.com" and model.lower().rsplit("/", 1)[-1] == "gemini-4-hydrogen"):
         # This endpoint explicitly rejects even an operator-supplied disabled value.
         extra.pop("thinking", None)
@@ -254,7 +264,7 @@ async def generate(provider, messages, prompt, tools, *, limit, thinking, choice
     anthropic = callable(getattr(provider, "_prepare_payload", None)) and callable(getattr(provider, "_apply_thinking_config", None))
     messages = _contexts(messages, anthropic=anthropic)
     if callable(getattr(provider, "_prepare_query_config", None)) and callable(getattr(provider, "_prepare_conversation", None)):
-        response = await _gemini(provider, messages, prompt, tools, limit, choice, json_output)
+        response = await _gemini(provider, messages, prompt, tools, limit, thinking, choice, json_output)
     elif callable(getattr(provider, "_prepare_chat_payload", None)):
         response = await _openai(provider, messages, prompt, tools, limit, thinking, choice, json_output)
     elif anthropic:

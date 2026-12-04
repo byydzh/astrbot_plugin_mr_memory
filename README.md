@@ -121,7 +121,7 @@ flowchart LR
 | --- | --- | --- |
 | `local_serving_enabled` | `true` | 开启回答前潜意识回忆，向 AstrBot 主回复模型注入语义背景 |
 | `local_serving_reader_provider_id` | `""` | 独立指定回答前记忆模型；留空沿用 `subconscious_provider_id` |
-| `local_serving_reader_thinking_mode` | `"disabled"` | 前台思考模式（`disabled` / `enabled`，直连 DeepSeek 时生效） |
+| `local_serving_reader_thinking_mode` | `"disabled"` | 仅限回答前回忆。直连 Gemini 或 DeepSeek 可选「沿用提供商设置」或「由模型决定」（每轮省略思考参数）。旧值 `disabled` / `enabled` 指定 DeepSeek 关 / 开，Gemini 沿用提供商设置。其他接口沿用提供商设置。 |
 | `max_loop_steps` | `6` | 回答前记忆模型最多调用轮数，包含最后的正文交付轮；一轮可以发出多个工具调用 |
 | `memory_max_tokens` | `8192` | 回答前单轮记忆模型输出 Token 上限 |
 | `recent_messages` | `24` | 为本轮回忆准备的近期群消息条数；更早材料可另行检索 |
