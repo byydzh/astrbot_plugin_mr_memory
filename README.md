@@ -122,7 +122,7 @@ flowchart LR
 | `local_serving_enabled` | `true` | 开启回答前潜意识回忆，向 AstrBot 主回复模型注入语义背景 |
 | `local_serving_reader_provider_id` | `""` | 独立指定回答前记忆模型；留空沿用 `subconscious_provider_id` |
 | `local_serving_reader_thinking_mode` | `"disabled"` | 仅限回答前回忆。直连 Gemini 或 DeepSeek 可选「沿用提供商设置」或「由模型决定」（每轮省略思考参数）。旧值 `disabled` / `enabled` 指定 DeepSeek 关 / 开，Gemini 沿用提供商设置。其他接口沿用提供商设置。 |
-| `max_loop_steps` | `6` | 回答前记忆模型最多调用轮数，包含最后的正文交付轮；一轮可以发出多个工具调用 |
+| `max_loop_steps` | `4` | 回答前回忆的总轮数上限，包含最后的正文交付轮。每轮最多执行两次查图，可提前交付。 |
 | `memory_max_tokens` | `8192` | 回答前单轮记忆模型输出 Token 上限 |
 | `recent_messages` | `24` | 为本轮回忆准备的近期群消息条数；更早材料可另行检索 |
 | `local_serving_max_chars` | `12000` | 注入给主回复模型的语义背景字符上限 |
@@ -174,7 +174,7 @@ flowchart LR
 
 - **OpenAI Chat Completions**
 - **OpenAI Responses**
-- **Google Gemini**（使用所选 Provider 的原生适配，显式结束工具调用的轮次会移除工具）
+- **Google Gemini**（MR 只声明本次私有记忆工具。收尾轮保留函数声明并将调用模式设为 `NONE`。主聊天使用自己的工具配置。）
 - **Anthropic Messages**
 
 直连 DeepSeek 时可分别配置前后台思考模式。其他自定义 AstrBot Provider 的 `text_chat` 需显式支持 `func_tool` 及逐轮输出上限参数，后台 JSON 交付还需支持 `response_format`。所选模型也须接受相应请求。

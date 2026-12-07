@@ -8,7 +8,7 @@
   "local_serving_max_chars": {"description": "提供给主模型的语义背景字符上限", "type": "int", "default": 12000, "hint": "限制本次背景的长度；不限制记忆模型查询原文的次数。"},
   "local_serving_reader_provider_id": {"description": "回答前记忆模型（可选）", "type": "string", "default": "", "_special": "select_provider", "hint": "留空沿用后台记忆模型；只影响 MR，不修改 AstrBot 主回复模型。"},
   "local_serving_reader_thinking_mode": {"description": "回答前记忆模型的思考模式", "type": "string", "options": ["沿用提供商设置", "由模型决定", "disabled", "enabled"], "default": "disabled", "hint": "直连 Gemini 或 DeepSeek 时，选「由模型决定」会在每轮回忆请求中省略思考参数。disabled / enabled 仅对直连 DeepSeek 指定关 / 开，Gemini 使用这两个旧值时沿用提供商设置。其他接口沿用提供商设置。"},
-  "max_loop_steps": {"description": "回答前记忆模型最多调用轮数", "type": "int", "default": 6, "hint": "模型可以主动搜索、继续阅读或提前结束，不要求固定跑满。"},
+  "max_loop_steps": {"description": "回答前记忆模型最多调用轮数", "type": "int", "default": 4, "hint": "包含最后交付轮。每轮最多执行两次查图，已有材料足够时可提前交付。"},
   "memory_max_tokens": {"description": "回答前单轮记忆模型输出 Token 上限", "type": "int", "default": 8192, "hint": "包含模型原生计入输出的内容；8192 沿用旧 Reader 的输出上限。"},
   "recent_messages": {"description": "初次交给记忆模型的近期群消息数", "type": "int", "default": 24, "hint": "模型仍可通过工具继续读取更早的原文及上下文。"},
   "advanced_memory_enabled": {"description": "旧配置 · 启用实验性反思与高级连接", "type": "bool", "default": false, "hint": "保留已有配置值供兼容读取；当前版本已移除高级反思与反馈学习执行入口。"},

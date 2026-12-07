@@ -89,7 +89,7 @@ class CapabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(await provider._prepare_query_config({"messages": ["main chat"]}), base)
             release.set()
             reader = await pending
-            self.assertEqual((reader.thinking_config, reader.tools, reader.tool_config), (None, ["web"], "auto"))
+            self.assertEqual((reader.thinking_config, reader.tools, reader.tool_config), (None, None, None))
             self.assertEqual(base.thinking_config, "LOW")
         finally:
             pending.cancel()
@@ -173,21 +173,20 @@ class NativeTransportTests(unittest.IsolatedAsyncioTestCase):
         for n, body in enumerate(wire):
             self.assertEqual(body["generationConfig"]["maxOutputTokens"], 222)
             decl = [f for t in body.get("tools", []) for f in t.get("functionDeclarations", [])]
-            self.assertEqual(len(decl), [12, 11, 0][n])
+            self.assertEqual(len(decl), [12, 11, 11][n])
+            self.assertEqual([set(t) for t in body["tools"]], [{"functionDeclarations"}])
+            self.assertEqual(body["toolConfig"]["functionCallingConfig"]["mode"], "NONE" if n == 2 else "AUTO")
             if n < 2:
-                self.assertTrue(any("googleSearch" in t for t in body["tools"]))
-                self.assertTrue(any("urlContext" in t for t in body["tools"]))
                 if ledger is not None:
                     config = body["generationConfig"]["thinkingConfig"]
                     self.assertEqual(config.get("thinkingLevel", config.get("thinking_level")), "LOW", config)
-                    self.assertEqual(body["toolConfig"]["functionCallingConfig"]["mode"], "VALIDATED")
             if n == 1:
                 self.assertIn("c2lnbmVk", json.dumps(body["contents"]))
                 remember = next(f for f in decl if f["name"] == "remember")
                 schema = remember.get("parametersJsonSchema", remember.get("parameters_json_schema"))
                 self.assertIsNotNone(schema, remember.keys())
                 self.assertIn("anyOf", schema["properties"]["items"]["items"])
-        self.assertFalse(wire[-1].get("tools"))
+        self.assertEqual(wire[-1]["tools"], wire[-2]["tools"])
         self.assertEqual(wire[-1]["generationConfig"]["responseMimeType"], "application/json")
         self.assertEqual(provider._prepare_query_config, original)
         if ledger is not None:
@@ -201,6 +200,9 @@ class NativeTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reader_wire[-1]["generationConfig"]["responseMimeType"], "application/json")
         self.assertEqual(provider.provider_config["gm_thinking_config"]["level"], "LOW")
         self.assertEqual(provider._prepare_query_config, original)
+        chat = await provider._prepare_query_config({"model": provider.get_model()}, _tool_set())
+        self.assertTrue(any(t.google_search is not None for t in chat.tools))
+        self.assertTrue(any(t.url_context is not None for t in chat.tools))
 
     async def test_anthropic_keeps_signatures_budget_and_free_form_writes(self):
         from astrbot.core.provider.sources.anthropic_source import ProviderAnthropic

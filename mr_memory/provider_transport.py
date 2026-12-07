@@ -65,6 +65,25 @@ def _contexts(messages, *, anthropic=False):
 
 MODEL_DEFAULT_THINKING = "由模型决定"
 
+
+def gemini_turn_detail(response):
+    """Small numeric receipts for distinguishing billed text, pixels and signed history."""
+    raw = field(response, "raw_completion")
+    usage = field(raw, "usage_metadata")
+    if not usage:
+        return {}
+    candidates = field(raw, "candidates") or []
+    parts = (field(field(candidates[0], "content"), "parts") or []) if candidates else []
+    details = field(usage, "prompt_tokens_details") or []
+    def modality(p):
+        value = field(p, "modality")
+        return str(getattr(value, "value", value))
+    return {"gemini": {
+        "input_by_modality": {modality(p): field(p, "token_count", 0) for p in details},
+        "signature_bytes": sum(len(field(p, "thought_signature") or b"") for p in parts),
+        "native_tool_results": sum(field(p, "tool_response") is not None for p in parts),
+    }}
+
 # Keep AstrBot's bound provider and native-tool hooks. Apply overrides after
 # those hooks build the SDK config, and only for the registered request.
 _gemini_scopes = {}
@@ -81,6 +100,8 @@ def _gemini_request_options(provider, payload, overrides):
         async def prepare(payloads, *args, **kwargs):
             config = await original(payloads, *args, **kwargs)
             if changes := pending.get(id(payloads)):
+                if changes.get("tools") and not any(field(t, "function_declarations") for t in config.tools or []):
+                    raise ValueError("当前 Gemini 模型未接受 MR 的函数声明")
                 return config.model_copy(update=changes)
             return config
         previous = vars(provider).get("_prepare_query_config")
@@ -106,20 +127,26 @@ async def _gemini(provider, messages, prompt, tools, limit, thinking, choice, js
                "max_tokens": limit}
     if choice:
         payload["tool_choice"] = choice
-    if tools is not None and choice != "none":
+    # Only MR's own functions belong on a private lookup or consolidation.
+    # The shared AstrBot provider may also serve public chat with native web tools.
+    overrides = {"tools": None, "tool_config": None}
+    if tools is not None and tools.tools:
+        from google.genai import types
         # AstrBot's legacy Google Schema converter narrows type unions and
         # drops open-object constraints. The SDK accepts JSON Schema natively.
         declarations = [{"name": t.name, "description": t.description, "parameters_json_schema": t.parameters}
                         for t in tools.tools]
         tools = copy.copy(tools)
         tools.get_func_desc_google_genai_style = lambda: {"function_declarations": declarations}
-    overrides = {"thinking_config": None} if thinking == MODEL_DEFAULT_THINKING else {}
-    if choice == "none":
-        overrides.update(tools=None, tool_config=None)
-        if json_output:
-            overrides["response_mime_type"] = "application/json"
+        mode = {"none": "NONE", "required": "ANY"}.get(choice, "AUTO")
+        overrides.update(tools=[types.Tool(function_declarations=declarations)],
+                         tool_config=types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode=mode)))
+    if thinking == MODEL_DEFAULT_THINKING:
+        overrides["thinking_config"] = None
+    if json_output:
+        overrides["response_mime_type"] = "application/json"
     with _gemini_request_options(provider, payload, overrides):
-        return await provider._query(payload, None if choice == "none" else tools, request_max_retries=1)
+        return await provider._query(payload, tools, request_max_retries=1)
 
 
 def _request_provider(provider):

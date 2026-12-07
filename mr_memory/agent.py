@@ -18,7 +18,7 @@ from .cognition import visible_memories
 from .handoff import format_background as _background_text
 from .memory_protocol import BASIC_CONSOLIDATION_PROMPT, BASIC_RECALL_PROMPT, TOOL_SCHEMAS, _tool_set, tool_definitions
 from .tool_calls import response_calls, memory_text_arguments
-from .provider_transport import assistant_history, finish_reason as _finish_reason, generate
+from .provider_transport import assistant_history, finish_reason as _finish_reason, gemini_turn_detail, generate
 from .model_json import decode_background, decode_envelope
 
 
@@ -706,6 +706,7 @@ class ModelSession:
                          elapsed_ms=(time.monotonic() - began) * 1000,
                          completion_text=str(getattr(response, "completion_text", "") or ""), usage=usage,
                          finish_reason=_finish_reason(response),
+                         **gemini_turn_detail(response),
                          tool_names=list(getattr(response, "tools_call_name", None) or []))
         return response
 

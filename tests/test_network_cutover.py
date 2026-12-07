@@ -18,6 +18,53 @@ from mr_memory.network.raw_recall import current_pictures, original_image
 from tests import seed_legacy_scope
 
 
+def test_repeated_explore_closes_and_replies_to_every_parallel_call(monkeypatch):
+    packet = {"旧图入口": [], "人物候选": [], "路径": [], recall.DIRECTORY: []}
+    monkeypatch.setattr(recall, "tools", lambda vision: object())
+    scans = []
+    async def snapshot(store, fn, *args):
+        if fn is recall.locate:
+            return packet
+        scans.append(args[0])
+        return {}
+    monkeypatch.setattr(recall, "snapshot", snapshot)
+    def response(n):
+        return SimpleNamespace(completion_text="" if n < 3 else "依据已交付", usage={},
+                               tools_call_name=["explore_memory"] * (3 if n == 1 else 1 if n == 2 else 0),
+                               tools_call_args=([{"queries": ["同一线索"]}, {"read": ["S|1"]}, {"walk": ["M|2"]}]
+                                                if n == 1 else [{"queries": ["同一线索"]}] if n == 2 else []),
+                               tools_call_ids=[f"{n}-{i}" for i in range(3 if n == 1 else 1 if n == 2 else 0)])
+    async def turn(conv, prompt, menu, n, *, tool_choice):
+        if n == 3:
+            assert tool_choice == "none"
+            bodies = {r["tool_call_id"]: json.loads(r["content"]) for r in conv if r["role"] == "tool"}
+            assert set(bodies) == {"1-0", "1-1", "1-2", "2-0"}
+            assert bodies["1-2"]["executed"] is False and bodies["2-0"]["already_served"]
+        return response(n)
+    agent = SimpleNamespace(store=SimpleNamespace(bind_network_space=lambda *_: None),
+                            embedder=SimpleNamespace(query=AsyncMock(return_value=[1.0]), model_id="m", dimensions=1),
+                            max_turns=6, timeout_seconds=4, _model_turn=turn, _emit=AsyncMock())
+    assert asyncio.run(recall.reconstruct(agent, {"plain_text": "测试"}, [])).status == "completed"
+    assert len(scans) == 2
+
+
+def test_recall_tool_budget_preserves_full_reads_links_and_long_text_continuation():
+    from mr_memory.network.recall_evidence import DIRECTORY, RecallEvidence
+    person = ["u1", "昵称", []]
+    known = {"id": "S|1", "preview": "摘要"}
+    state = RecallEvidence({"旧图入口": [known], DIRECTORY: [person]})
+    edge = {"id": "S|1", "src": "M|2", "dst": "S|1", "rel": "supports", "preview": "摘要"}
+    raw = {"S|1": {"id": "S|1", "body": "新" * 5100}, "walk:M|2": [edge],
+           "semantic": [known] * 20, DIRECTORY: [person], "raw": {"matches": {}, "exchange": []}}
+    a = state.project(raw, 0, 6000)
+    assert len(recall.packed(a)) <= 6000
+    assert a["semantic"][0] == "S|1" and a[DIRECTORY] == []
+    assert a["walk:M|2"][0]["rel"] == "supports" and "preview" not in a["walk:M|2"][0]
+    assert state.project({"S|1": {"already_read": True}}, 0, 6000)["S|1"] == {"already_read": True}
+    page = state.project({"S|1": raw["S|1"]}, a["S|1"]["next_read_offset"], 6000)
+    assert a["S|1"]["body"] + page["S|1"]["body"] == raw["S|1"]["body"]
+
+
 def test_exact_witness_without_embedding_opens_image_and_exchange(tmp_path):
     store = Store(tmp_path / "scope.db", "test:GroupMessage:one")
     photo = tmp_path / "media_image_capture.png"
