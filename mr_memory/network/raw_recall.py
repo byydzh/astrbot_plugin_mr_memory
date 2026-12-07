@@ -4,18 +4,7 @@ import base64
 import json
 from pathlib import Path
 
-
-def media_types(parts):
-    kinds = []
-    for part in parts:
-        if not isinstance(part, dict):
-            continue
-        kind = part.get("type")
-        if kind in ("image", "audio", "record", "video", "file", "nodes", "node"):
-            kinds.append(kind)
-        elif kind == "reply":
-            kinds.extend("quoted_" + k for k in media_types(part.get("content") or []))
-    return list(dict.fromkeys(kinds))
+from .recall_view import media_types, prose
 
 
 # The message is the authority for text and author; the graph owns its visibility.
@@ -59,10 +48,11 @@ def literal_exchange(net, umo, terms, people, cutoff):
             related[mid].update(r[0] for r in replies)
     records = []
     for mid in sorted({i for ids in related.values() for i in ids}):
-        row = db.execute("""SELECT m.sender_name,a.token,m.role,m.sent_at,m.plain_text,m.content_json
-            FROM messages m LEFT JOIN network_account a ON a.account=m.sender_id WHERE m.id=?""", (mid,)).fetchone()
+        row = db.execute("""SELECT m.sender_name,a.token,m.role,m.sent_at,m.plain_text,m.content_json,n.revision
+            FROM messages m JOIN node n ON n.id='E|message:'||m.id
+            LEFT JOIN network_account a ON a.account=m.sender_id WHERE m.id=?""", (mid,)).fetchone()
         records.append(dict(id=f"E|message:{mid}", name=row[0], speaker=row[1], role=row[2], at=row[3],
-                            preview=row[4][:360], media=media_types(json.loads(row[5]))))
+                            preview=prose(row[4], 360), media=media_types(json.loads(row[5])), revision=row[6]))
     records.sort(key=lambda row: row["at"])
     return {"matches": hits, "exchange": records}
 

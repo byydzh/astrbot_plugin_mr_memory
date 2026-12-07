@@ -540,6 +540,7 @@ class MrMemoryPlugin(Star):
             prepared = True
             agent = self.agent(store)
             agent.member_prefix = prefix
+            agent.member_accounts = pool['account_ids']
             # Reuse precisely the identity information already supplied to the
             # main model, including this request's additions to the stable pool.
             links = getattr(store, 'identity_links', {})

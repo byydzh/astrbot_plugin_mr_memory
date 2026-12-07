@@ -18,14 +18,19 @@ from mr_memory.network.raw_recall import current_pictures, original_image
 from tests import seed_legacy_scope
 
 
-def test_repeated_explore_closes_and_replies_to_every_parallel_call(monkeypatch):
+def test_repeated_explore_closes_and_replies_to_every_parallel_call(monkeypatch, tmp_path):
     packet = {"旧图入口": [], "人物候选": [], "路径": [], recall.DIRECTORY: []}
     monkeypatch.setattr(recall, "tools", lambda vision: object())
     scans = []
+    started = asyncio.Event()
     async def snapshot(store, fn, *args):
         if fn is recall.locate:
             return packet
         scans.append(args[0])
+        if args[0].get("read"):
+            await asyncio.wait_for(started.wait(), 1)
+        if args[0].get("queries"):
+            started.set()
         return {}
     monkeypatch.setattr(recall, "snapshot", snapshot)
     def response(n):
@@ -38,12 +43,17 @@ def test_repeated_explore_closes_and_replies_to_every_parallel_call(monkeypatch)
         if n == 3:
             assert tool_choice == "none"
             bodies = {r["tool_call_id"]: json.loads(r["content"]) for r in conv if r["role"] == "tool"}
-            assert set(bodies) == {"1-0", "1-1", "1-2", "2-0"}
+            assert list(bodies) == ["1-0", "1-1", "1-2", "2-0"]
+            assert prompt.startswith("<mr_member_directory>\n名册")
+            assert "remaining_s" in conv[-1]["content"]
             assert bodies["1-2"]["executed"] is False and bodies["2-0"]["already_served"]
         return response(n)
-    agent = SimpleNamespace(store=SimpleNamespace(bind_network_space=lambda *_: None),
+    db_path = tmp_path / "read.db"
+    sqlite3.connect(db_path).close()
+    agent = SimpleNamespace(store=SimpleNamespace(bind_network_space=lambda *_: None, path=db_path),
                             embedder=SimpleNamespace(query=AsyncMock(return_value=[1.0]), model_id="m", dimensions=1),
                             max_turns=6, timeout_seconds=4, _model_turn=turn, _emit=AsyncMock())
+    agent.member_prefix = "名册"
     assert asyncio.run(recall.reconstruct(agent, {"plain_text": "测试"}, [])).status == "completed"
     assert len(scans) == 2
 
@@ -63,6 +73,70 @@ def test_recall_tool_budget_preserves_full_reads_links_and_long_text_continuatio
     assert state.project({"S|1": {"already_read": True}}, 0, 6000)["S|1"] == {"already_read": True}
     page = state.project({"S|1": raw["S|1"]}, a["S|1"]["next_read_offset"], 6000)
     assert a["S|1"]["body"] + page["S|1"]["body"] == raw["S|1"]["body"]
+
+
+def test_slow_lookup_reserves_final_turn_and_allows_explicit_empty(monkeypatch, tmp_path):
+    db_path = tmp_path / "clock.db"
+    sqlite3.connect(db_path).close()
+    async def snap(store, fn, *args):
+        if fn is recall.locate:
+            return {"旧图入口": [], "人物候选": [], "路径": [], recall.DIRECTORY: []}
+        await asyncio.Event().wait()
+    async def turn(conv, prompt, menu, n, *, tool_choice):
+        if n == 1:
+            assert tool_choice is None
+            return SimpleNamespace(completion_text="", tools_call_name=["explore_memory"],
+                                   tools_call_args=[{"read": ["M|1"]}], tools_call_ids=["c1"])
+        assert n == 2 and tool_choice == "none"
+        assert json.loads(next(v["content"] for v in conv if v["role"] == "tool"))["status"] == "incomplete"
+        return SimpleNamespace(completion_text="无可补充")
+    monkeypatch.setattr(recall, "snapshot", snap)
+    monkeypatch.setattr(recall, "tools", lambda vision: object())
+    agent = SimpleNamespace(store=SimpleNamespace(path=db_path, bind_network_space=lambda *_: None),
+                            embedder=SimpleNamespace(query=AsyncMock(return_value=[1.0]), model_id="m", dimensions=1),
+                            max_turns=4, timeout_seconds=0.5, _emit=AsyncMock(), _model_turn=turn)
+    result = asyncio.run(recall.reconstruct(agent, {"plain_text":"你好"}, []))
+    assert result.status == "completed" and result.background == ""
+
+
+def test_recall_folds_witness_and_handle_but_reopens_new_revision():
+    from mr_memory.network.recall_evidence import DIRECTORY, RecallEvidence
+    key = "E|message:21"
+    state = RecallEvidence({"旧图入口": [], DIRECTORY: []}, [["account", "u1", []]])
+    record = dict(id=key, name="阿林", speaker="u1", role="USER", at=1670000000,
+                  revision=1, preview="昨晚去跑步", media=[])
+    raw = {"raw": {"matches": {"跑步": [key]}, "exchange": [record]},
+           "semantic": [{"id": key, "revision": 1, "preview": record["preview"]}],
+           DIRECTORY: [["u1", "阿林", []]]}
+    first = state.project(raw, 0, 6000)
+    assert first["semantic"] == [key] and first[DIRECTORY] == []
+    assert recall.packed(first).count(record["preview"]) == 1
+    assert state.project(raw, 0, 6000)["raw"]["refs"] == [key]
+    full = {key: {"id": key, "revision": 1, "body": "昨晚去跑步，跑了三公里"}}
+    assert state.project(full, 0, 6000)[key]["body"] == full[key]["body"]
+    assert state.project(full, 0, 6000)[key] == {"already_read": True}
+    full[key].update(revision=2, body="更正为五公里")
+    assert state.project(full, 0, 6000)[key]["body"] == "更正为五公里"
+
+
+def test_recall_transcripts_preserve_authors_and_hide_media_bytes():
+    from mr_memory.agent import _expand_message_tables
+    from mr_memory.network.recall_view import message, transcript
+    from mr_memory.request_context import RequestContext
+    svg = "<svg>" + "path " * 1700 + "</svg>"
+    encoded = "data:image/png;base64," + "QUJD" * 2000
+    source = [dict(id=i, sender_id=str(i % 2), sender_name="同名", role="USER", sent_at=1700000000+i,
+                   plain_text="前" + svg + encoded + "后", content=[]) for i in range(10)]
+    rows = [message(r, {"0":"u1", "1":"u2"}, 420) for r in source]
+    table = transcript(rows)
+    assert "local_dates" in table and _expand_message_tables(table) == rows
+    assert {r["sender_id"] for r in rows} == {"u1", "u2"}
+    assert "后" in rows[0]["text"] and len(rows[0]["text"]) < 100
+    assert "path " not in str(table) and "QUJD" not in str(table)
+    ctx = RequestContext(SimpleNamespace(contexts=[{"role":"assistant","content":[
+        {"type":"text","text":"可见"}, {"thought":True,"text":"私有"}, {"inlineData":{"data":encoded}}]}]))
+    assert recall.visible_turn(ctx, 0) == {"role":"assistant", "text":"可见"}
+    assert recall.visible_turn(ctx, 1)["status"] == "out_of_range"
 
 
 def test_exact_witness_without_embedding_opens_image_and_exchange(tmp_path):
@@ -243,6 +317,8 @@ def test_scope_consumes_once_and_reopens_with_evidence(tmp_path, width, migrated
         assert (await writer.consolidate(plugin, store, True))["status"] == "idle"
         assert full(store.db)[1] == 0
         entrances = recall.locate(store, "fixture", [vec], dict(sender_id="alice", plain_text="我来了"), [])
+        assert list(entrances)[-2:] == ["近期", "当前"]
+        assert len(entrances["旧图入口"]) <= 31
         assert entrances["人物候选"] == ["u0001"]
         assert any(v["region"] == "S" for v in entrances["旧图入口"])
         store.forget("alice")
