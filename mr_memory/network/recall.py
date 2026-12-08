@@ -376,19 +376,33 @@ async def reconstruct(agent, current, recent):
             last = finish_next or i == agent.max_turns or remaining <= reserve
             state = {"remaining_turns_including_this": 1 if last else agent.max_turns - i + 1,
                      "elapsed_s": int(elapsed), "remaining_s": max(0, int(remaining))}
-            note = " 请直接交付。" if last else ""
+            note = (" 这是本轮最后一次调用，禁止再调用任何工具。请直接用自然语言交付最终背景，"
+                    "确实无可补充时只答「无可补充」。") if last else ""
             conv.append({"role": "user", "content": "resource_state " + packed(state) + note})
-            response = await agent._model_turn(conv, system, menu, i, tool_choice="none" if last else None)
+            # Reuse the exploration tool configuration first. A rejected closing
+            # response is charged and traced, but never executed or added to history.
+            for attempt, choice in enumerate((None, "none") if last else (None,)):
+                if attempt and time.monotonic() - start >= agent.timeout_seconds:
+                    raise TimeoutError("收尾重试前已耗尽本次回忆的时间预算")
+                response = await agent._model_turn(conv, system, menu, i + attempt, tool_choice=choice)
+                _add_usage(result.usage, response)
+                text = (response.completion_text or "").strip()
+                try:
+                    calls = response_calls(response)
+                except ValueError:
+                    if not last:
+                        raise
+                    reason = "返回了无效的工具调用"
+                else:
+                    if not last or (text and not calls):
+                        break
+                    reason = "返回了工具调用" if calls else "返回了空正文"
+                if attempt:
+                    raise ValueError("收尾轮硬禁用工具后仍" + reason)
+                await agent._emit("retry", "收尾轮未交付，硬禁用工具重试一次", turn=i, reason=reason)
             last_latency = time.monotonic() - now
-            _add_usage(result.usage, response)
-            text = (response.completion_text or "").strip()
-            calls = response_calls(response)
-            if last and calls:
-                raise ValueError("收尾轮已禁用工具，提供商仍返回了工具调用")
             if not calls:
                 if not text:
-                    if last:
-                        raise ValueError("收尾轮没有返回可交付的正文")
                     conv.append({"role": "user", "content": "没有收到可交付正文，请直接写给前台。"})
                     continue
                 result.background = "" if text == "无可补充" else text

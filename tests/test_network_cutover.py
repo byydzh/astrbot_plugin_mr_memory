@@ -41,7 +41,8 @@ def test_repeated_explore_closes_and_replies_to_every_parallel_call(monkeypatch,
                                tools_call_ids=[f"{n}-{i}" for i in range(3 if n == 1 else 1 if n == 2 else 0)])
     async def turn(conv, prompt, menu, n, *, tool_choice):
         if n == 3:
-            assert tool_choice == "none"
+            assert tool_choice is None
+            assert "禁止再调用任何工具" in conv[-1]["content"]
             bodies = {r["tool_call_id"]: json.loads(r["content"]) for r in conv if r["role"] == "tool"}
             assert list(bodies) == ["1-0", "1-1", "1-2", "2-0"]
             assert prompt.startswith("<mr_member_directory>\n名册")
@@ -87,7 +88,7 @@ def test_slow_lookup_reserves_final_turn_and_allows_explicit_empty(monkeypatch, 
             assert tool_choice is None
             return SimpleNamespace(completion_text="", tools_call_name=["explore_memory"],
                                    tools_call_args=[{"read": ["M|1"]}], tools_call_ids=["c1"])
-        assert n == 2 and tool_choice == "none"
+        assert n == 2 and tool_choice is None
         assert json.loads(next(v["content"] for v in conv if v["role"] == "tool"))["status"] == "incomplete"
         return SimpleNamespace(completion_text="无可补充")
     monkeypatch.setattr(recall, "snapshot", snap)
@@ -97,6 +98,60 @@ def test_slow_lookup_reserves_final_turn_and_allows_explicit_empty(monkeypatch, 
                             max_turns=4, timeout_seconds=0.5, _emit=AsyncMock(), _model_turn=turn)
     result = asyncio.run(recall.reconstruct(agent, {"plain_text":"你好"}, []))
     assert result.status == "completed" and result.background == ""
+
+
+@pytest.mark.parametrize("first, retry, error", [
+    ("text", None, None),
+    ("tool", "text", None),
+    ("blank", "text", None),
+    ("tool", "tool", "硬禁用工具后仍返回了工具调用"),
+    ("blank", "blank", "硬禁用工具后仍返回了空正文"),
+    ("tool", "timeout", TimeoutError),
+])
+def test_closing_reuses_tools_and_only_retries_rejected_delivery(monkeypatch, first, retry, error):
+    menu = object()
+    monkeypatch.setattr(recall, "tools", lambda vision: menu)
+    locate = AsyncMock(return_value={"旧图入口": [], "人物候选": [], "路径": [], recall.DIRECTORY: []})
+    monkeypatch.setattr(recall, "snapshot", locate)
+    requests = []
+
+    async def turn(conv, prompt, tools, n, *, tool_choice):
+        assert tools is menu and n == len(requests) + 1
+        assert "确实无可补充时只答「无可补充」" in conv[-1]["content"]
+        requests.append((tool_choice, json.dumps(conv, ensure_ascii=False), prompt))
+        reply = (first, retry)[n - 1]
+        if reply == "timeout":
+            await asyncio.Event().wait()
+        response = SimpleNamespace(completion_text="背景" if reply != "blank" else " \n", usage={"output": 7})
+        if reply == "tool":
+            response.tools_call_name = ["explore_memory"]
+            response.tools_call_args = [{"read": ["M|1"]}]
+            response.tools_call_ids = ["rejected"]
+        return response
+
+    agent = SimpleNamespace(store=SimpleNamespace(bind_network_space=lambda *_: None),
+                            embedder=SimpleNamespace(query=AsyncMock(return_value=[1.0]), model_id="m", dimensions=1),
+                            max_turns=1, timeout_seconds=0.25 if retry == "timeout" else 4,
+                            _emit=AsyncMock(), _model_turn=turn)
+    run = recall.reconstruct(agent, {"plain_text": "测试"}, [])
+    if error is TimeoutError:
+        with pytest.raises(TimeoutError):
+            asyncio.run(run)
+    elif error:
+        with pytest.raises(ValueError, match=error):
+            asyncio.run(run)
+    else:
+        result = asyncio.run(run)
+        assert result.background == "背景" and result.tool_calls == []
+        assert result.usage["output"] == 7 * len(requests)
+    assert [r[0] for r in requests] == ([None, "none"] if retry else [None])
+    assert len({r[1:] for r in requests}) == 1
+    assert all("rejected" not in r[1] for r in requests)
+    locate.assert_awaited_once()
+    retries = [call for call in agent._emit.await_args_list if call.args[0] == "retry"]
+    assert len(retries) == int(retry is not None)
+    if retries:
+        assert retries[0].kwargs["reason"] == ("返回了工具调用" if first == "tool" else "返回了空正文")
 
 
 def test_recall_folds_witness_and_handle_but_reopens_new_revision():
