@@ -100,6 +100,7 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_group_reply_uses_network_with_configured_encoder(self):
         current = event()
+        self.context.get_provider_by_id.return_value.provider_config = {"modalities": ["text"]}
         current.bot = SimpleNamespace(get_group_member_list=AsyncMock(return_value=[]))
         self.embedder.model_id = "three-dimensional-fixture"
         self.embedder.dimensions = 3
@@ -125,9 +126,9 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
         current = event()
         store = await self.plugin.store_for(current)
         request = ProviderRequest(prompt="群里说过什么")
-        with self.assertRaisesRegex(ValueError, "迁入 Plan D"):
+        with self.assertRaisesRegex(ValueError, "请先完成记忆迁移"):
             await self.plugin.inject_subconscious_memory(current, request)
-        with self.assertRaisesRegex(ValueError, "迁入 Plan D"):
+        with self.assertRaisesRegex(ValueError, "请先完成记忆迁移"):
             await self.plugin.consolidate(store, force=True)
         self.context.get_provider_by_id.assert_not_called()
         self.assertFalse(request.extra_user_content_parts)
@@ -139,7 +140,7 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await retired.reconstruct({}, [], {})
         with self.assertRaisesRegex(ValueError, "已停用旧记忆引擎"):
             await retired.consolidate([], {})
-        with self.assertRaisesRegex(ValueError, "迁入 Plan D"):
+        with self.assertRaisesRegex(ValueError, "请先完成记忆迁移"):
             await self.plugin.bind_scope(None, store)
 
     async def test_user_generation_tools_and_sent_output_survive_store_reopen(self):

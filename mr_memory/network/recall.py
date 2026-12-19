@@ -307,7 +307,7 @@ async def reconstruct(agent, current, recent):
         conv = [{"role": "user", "content": packed(packet)}]
         await agent._emit(
             "graph",
-            "已定位本群新网入口",
+            "已定位本群记忆检索入口",
             network="plan_d",
             actors=packet["人物候选"],
             paths=packet["路径"],
@@ -472,12 +472,12 @@ async def reconstruct(agent, current, recent):
                             served[signature] = generation
                             fingerprints[signature] = fingerprint
                 result.tool_calls.append({"name": call.name, "arguments": args})
-                await agent._emit("tool", "查阅本群新网", name=call.name, arguments=args, result=out)
+                await agent._emit("tool", "查阅本群记忆网络", name=call.name, arguments=args, result=out)
                 conv.append({"role": "tool", "name": call.name, "tool_call_id": call.id, "content": packed(out)})
             if pictures:
                 conv.append({"role": "user", "content": pictures})
             finish_next = tool_deadline_hit or repeated == min(len(calls), CALLS_PER_ROUND)
-        raise ValueError("新网召回达到配置轮数，未收到交付正文")
+        raise ValueError("回答前回忆已达到轮数上限，未收到背景正文")
 
 
 async def snapshot(store, fn, *args):

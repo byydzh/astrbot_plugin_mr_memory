@@ -148,7 +148,7 @@ def _serialized(method):
 
 
 class Store:
-    MIGRATION_REQUIRED = "该群旧记忆网络已停用，请先按本群历史迁入 Plan D 四区网络。"
+    MIGRATION_REQUIRED = "该群仍使用旧版记忆库，请先完成记忆迁移。"
 
     @property
     def is_group_memory(self):

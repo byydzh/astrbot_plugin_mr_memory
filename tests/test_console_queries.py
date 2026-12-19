@@ -190,5 +190,5 @@ def test_legacy_graph_cannot_serve_even_an_empty_search(scope):
     store, page = scope
     assert not store.network_enabled
     for handler in ("graph", "memories"):
-        with pytest.raises(ValueError, match="迁入 Plan D"):
+        with pytest.raises(ValueError, match="请先完成记忆迁移"):
             call(page, handler)

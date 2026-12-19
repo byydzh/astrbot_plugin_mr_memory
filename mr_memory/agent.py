@@ -718,11 +718,11 @@ class ModelSession:
 
 
 class MemoryAgent(ModelSession):
-    """External consumers own their own stores. MR group chat uses Plan D."""
+    """External consumers own their own stores. MR group chat uses the four-region network."""
 
     def _require_external_scope(self):
         if getattr(self.store, "is_group_memory", False):
-            raise ValueError("MR 群聊已停用旧记忆引擎，请使用 Plan D 四区网络")
+            raise ValueError("MR 群聊已停用旧记忆引擎，请使用四区记忆网络")
 
     @staticmethod
     def _arguments(name, arguments):

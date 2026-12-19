@@ -34,7 +34,7 @@ const state = {
 };
 
 /* =========================================================================
-   DOMAIN MAPS: PLAN D REGIONS, KINDS, STATUSES
+   DOMAIN MAPS: REGIONS, KINDS, STATUSES
    ========================================================================= */
 const REGIONS = {
   M: { code: "M", name: "M区 · 经历与跨期桥", short: "M 经历", desc: "情节经历、事件、语义概括与跨月桥" },
@@ -1408,9 +1408,9 @@ function renderNetworkHero(counts) {
   barEl.replaceChildren();
 
   if (net && net.engine === "plan_d") {
-    if (badge) badge.textContent = "PLAN D";
-    $("hero-engine-label").textContent = "PLAN D · 四脑区认知记忆网络";
-    $("hero-title").textContent = "全图四区实时拓扑分布";
+    if (badge) badge.textContent = "四区网络";
+    $("hero-engine-label").textContent = "四区记忆网络";
+    $("hero-title").textContent = "各区节点分布";
     const reg = net.regions || {};
     const eCnt = Number(reg.E || 0);
     const mCnt = Number(reg.M || 0);
@@ -1464,7 +1464,7 @@ function renderNetworkHero(counts) {
   } else {
     if (badge) badge.textContent = "待迁移";
     $("hero-engine-label").textContent = "旧群库 · 记忆网络待迁移";
-    $("hero-title").textContent = net?.reason || "请先将本群历史迁入 Plan D，再使用群聊记忆";
+    $("hero-title").textContent = net?.reason || "该群仍使用旧版记忆库，请先完成记忆迁移。";
     for (const id of ["hero-total-nodes", "hero-total-edges", "hero-watermark", "nav-badge-nodes"]) {
       $(id).textContent = "—";
     }

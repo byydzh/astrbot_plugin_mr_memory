@@ -42,7 +42,7 @@ class BasicConsolidationTests(unittest.IsolatedAsyncioTestCase):
         store = await self.plugin.store_for(fixtures.event())
         message = store.append_message(self.plugin.message(fixtures.event()))
         store.start_learning_task("background", [message["id"]], pending_ids=[])
-        with self.assertRaisesRegex(ValueError, "迁入 Plan D"):
+        with self.assertRaisesRegex(ValueError, "请先完成记忆迁移"):
             await self.plugin.learn(store, force=True)
         self.context.get_provider_by_id.assert_not_called()
         self.assertIsNotNone(store.learning_task("background"))

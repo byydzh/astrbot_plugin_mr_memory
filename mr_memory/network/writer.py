@@ -333,7 +333,7 @@ async def consolidate(plugin, store, force):
         )
         await trace.emit(
             "input",
-            "打开本群新网整理材料",
+            "读取本群待整理材料",
             phase_name=phase,
             source_ids=list(p.get("digests", {})),
             opened=visible,
