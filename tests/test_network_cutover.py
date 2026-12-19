@@ -371,7 +371,13 @@ def test_scope_consumes_once_and_reopens_with_evidence(tmp_path, width, migrated
         assert any(e["active_after"] == 1 for e in receipt["runs"][1]["edges"])
         assert (await writer.consolidate(plugin, store, True))["status"] == "idle"
         assert full(store.db)[1] == 0
-        entrances = recall.locate(store, "fixture", [vec], dict(sender_id="alice", plain_text="我来了"), [])
+        card = None if migrated else "本群名片"
+        entrances = recall.locate(store, "fixture", [vec], dict(
+            sender_id="alice", sender_name=card or "平台名", platform_nickname="平台名",
+            group_card=card, plain_text="我来了"), [])
+        assert entrances["当前"]["group_card"] == card
+        assert entrances["当前"]["platform_nickname"] == "平台名"
+        assert entrances["当前"]["sender_name"] == (card or "平台名")
         assert list(entrances)[-2:] == ["近期", "当前"]
         assert len(entrances["旧图入口"]) <= 31
         assert entrances["人物候选"] == ["u0001"]
