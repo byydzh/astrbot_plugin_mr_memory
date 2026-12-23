@@ -105,7 +105,7 @@ flowchart LR
 
 ## 核心配置参考
 
-配置页公开 35 项，其中 34 项参与当前运行，1 项保留旧配置值。另有 5 项隐藏的旧反馈学习字段。字段名和默认值见 [`_conf_schema.json`](_conf_schema.json)。
+配置页公开 36 项，其中 35 项参与当前运行，1 项保留旧配置值。另有 5 项隐藏的旧反馈学习字段。字段名和默认值见 [`_conf_schema.json`](_conf_schema.json)。
 
 ### 采集、回补与成员前缀
 
@@ -154,6 +154,7 @@ flowchart LR
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `embedding_enabled` | `true` | 启用语义向量。四区库的前台回忆和后台整理均要求开启 |
+| `vector_cache_mib` | `-1` | 回答前检索的全群共享缓存预算（MiB）。自动模式按有效总内存的 20% 估算上限，无法探测时关闭。可填正整数指定上限，或填 0 关闭。检测到内存紧张时优先保留约四分之一的可用空间，未缓存的群照常从 SQLite 精确检索。 |
 | `embedding_provider_id` | `""` | 留空由 MR 独立加载；填写共享本地向量插件 Provider ID 后复用同一模型实例 |
 | `embedding_model_name` | `"BAAI/bge-small-zh-v1.5"` | 本地 Sentence Transformers 向量模型名称 |
 | `embedding_query_prompt_name` | `"auto"` | 查询提示名；`auto` 会为 Harrier 自动选择 `web_search_query`，其余模型不附加提示 |

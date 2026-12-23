@@ -111,7 +111,8 @@ class Console:
         async with self.plugin.open_lock:
             if umo not in self.plugin.stores:
                 self.plugin.stores[umo] = await asyncio.to_thread(
-                    Store, self.plugin.scope_dir / (hashlib.sha256(umo.encode()).hexdigest() + ".db"), umo)
+                    Store, self.plugin.scope_dir / (hashlib.sha256(umo.encode()).hexdigest() + ".db"), umo,
+                    vector_pool=getattr(self.plugin, "vector_pool", None))
                 self.plugin.identities.configure(self.plugin.stores[umo])
                 self.plugin.state_locks[umo] = asyncio.Lock()
         return self.plugin.stores[umo]

@@ -159,9 +159,10 @@ class Store:
         if not self.network_enabled:
             raise ValueError(self.MIGRATION_REQUIRED)
 
-    def __init__(self, path: str | Path, umo: str):
+    def __init__(self, path: str | Path, umo: str, *, vector_pool=None):
         self._lock = RLock()
         self._read_gate = asyncio.Lock()
+        self.vector_cache = None
         self.umo = str(umo).strip()
         if not self.umo:
             raise ValueError("Store requires an explicit group scope")
@@ -199,6 +200,10 @@ class Store:
             from .network.storage import upgrade_vector_space
             upgrade_vector_space(self.db, self.umo)
             ensure_schema(self)
+            if vector_pool is not None and vector_pool.mib:
+                from .network.vector_cache import VectorCache, install
+                install(self.db)
+                self.vector_cache = VectorCache(vector_pool)
         if not feedback_queue_exists:
             # The old cursor remains a legacy floor. Preserve sparse progress
             # on the unfinished old task too, without advancing that floor.
@@ -220,6 +225,8 @@ class Store:
 
     @_serialized
     def close(self) -> None:
+        if self.vector_cache is not None:
+            self.vector_cache.close()
         self.db.close()
 
     async def read_async(self, method, /, *args, **kwargs):

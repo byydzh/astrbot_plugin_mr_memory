@@ -25,6 +25,7 @@ from .mr_memory.embedding import Embedder
 from .mr_memory.shared_embedding import SharedEmbedder
 from .mr_memory.store import Store
 from .mr_memory.settings import normalize_settings
+from .mr_memory.network.vector_cache import VectorPool
 from .mr_memory.console import register_console
 from .mr_memory.trace import RunTrace
 from .mr_memory.request_context import RequestContext
@@ -139,6 +140,7 @@ class MrMemoryPlugin(Star):
         self.identities = IdentityBindings(self.data_dir / "platform_bindings.json")
         self.identity_lock = asyncio.Lock()
         self.stores: dict[str, Store] = {}
+        self.vector_pool = VectorPool(config["vector_cache_mib"])
         self.active_scopes: set[str] = set()
         self.open_lock = asyncio.Lock()
         self.state_locks: dict[str, asyncio.Lock] = {}
@@ -197,7 +199,7 @@ class MrMemoryPlugin(Star):
         for path, umo in await asyncio.to_thread(reflection_scopes):
             async with self.open_lock:
                 if umo not in self.stores:
-                    self.stores[umo] = await asyncio.to_thread(Store, path, umo)
+                    self.stores[umo] = await asyncio.to_thread(Store, path, umo, vector_pool=self.vector_pool)
                     self.identities.configure(self.stores[umo])
                     self.state_locks[umo] = asyncio.Lock()
                 self.active_scopes.add(umo)
@@ -221,7 +223,7 @@ class MrMemoryPlugin(Star):
             self.active_scopes.add(umo)
             if umo not in self.stores:
                 path = self.scope_dir / (hashlib.sha256(umo.encode()).hexdigest() + ".db")
-                self.stores[umo] = await asyncio.to_thread(Store, path, umo)
+                self.stores[umo] = await asyncio.to_thread(Store, path, umo, vector_pool=self.vector_pool)
                 self.identities.configure(self.stores[umo])
                 self.state_locks[umo] = asyncio.Lock()
         return self.stores[umo]
