@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -120,6 +121,102 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
             request = ProviderRequest(prompt="刚才群里说了什么？")
             await self.plugin.inject_subconscious_memory(current, request)
         self.assertTrue(any("已读到本群原话。" in part.text for part in request.extra_user_content_parts))
+
+    async def test_queue_checks_draft_against_fresh_locked_context(self):
+        await self._run_queue_check(use_tool=False)
+
+    async def test_queue_tool_result_and_deferred_context_are_bound_to_this_turn(self):
+        await self._run_queue_check(use_tool=True)
+
+    async def test_changed_prompt_drops_the_pre_lock_draft(self):
+        await self._run_queue_check(use_tool=False, changed=True)
+
+    async def test_queue_accepts_new_arrivals_but_rejects_withdrawn_sources(self):
+        from astrbot_plugin_mr_memory.mr_memory.network.recall import snapshot
+        from astrbot_plugin_mr_memory.mr_memory.network.waiting import still_visible, watermark
+
+        current = event()
+        await self.plugin.capture_group_message(current)
+        store = await self.plugin.store_for(current)
+        mark = await snapshot(store, watermark)
+        next_message = event()
+        next_message.message_obj.message_id = "next"
+        await self.plugin.capture_group_message(next_message)
+        self.assertTrue(await snapshot(store, still_visible, mark))
+        await asyncio.to_thread(store.delete_message, current.message_obj.message_id)
+        self.assertFalse(await snapshot(store, still_visible, mark))
+
+    async def _run_queue_check(self, *, use_tool, changed=False):
+        from astrbot.core.utils.session_lock import session_lock_manager
+        from astrbot_plugin_mr_memory.mr_memory.network.recall import visible_turn
+
+        self.context.get_config.return_value = {"wake_prefix": ["/"], "provider_settings": {"wake_prefix": "chat"}}
+        self.context.get_provider_by_id.return_value.provider_config = {"modalities": ["text"]}
+        self.embedder.model_id, self.embedder.dimensions = "queued", 3
+        self.embedder.query = AsyncMock(return_value=[1., 0., 0.])
+        first, second = event(), event()
+        second.message_obj.message_id = "second"
+        second.message_str = "chat 问后续"
+        second.message_obj.sender = MessageMember(user_id="1002", nickname="另一人")
+        second.bot = SimpleNamespace(get_group_member_list=AsyncMock(return_value=[]))
+        await self.plugin.capture_group_message(second)
+        store = await self.plugin.store_for(second)
+        await asyncio.to_thread(store.bind_network_space, self.embedder.model_id, 3)
+        await asyncio.to_thread(store.member_pool, self.plugin.config["member_prefix_capacity"])
+        release, locked, planned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        replies = []
+
+        async def preceding():
+            await self.plugin.prepare_waiting_query(first)
+            async with session_lock_manager.acquire_lock(first.unified_msg_origin):
+                self.plugin.waiting[first.unified_msg_origin][first].set()
+                locked.set()
+                await release.wait()
+                replies.append({"role": "assistant", "content": "刚发出的上一条回答"})
+
+        async def next_turn():
+            await self.plugin.prepare_waiting_query(second)
+            await planned.wait()
+            release.set()
+            async with session_lock_manager.acquire_lock(second.unified_msg_origin):
+                req = ProviderRequest(prompt="另一个问题" if changed else " 问后续", contexts=replies.copy())
+                await self.plugin.inject_subconscious_memory(second, req)
+                self.assertTrue(any("本轮背景" in part.text for part in req.extra_user_content_parts))
+
+        async def model_turn(agent, messages, *args, **kw):
+            if not planned.is_set():
+                planned.set()
+                if use_tool:
+                    return SimpleNamespace(completion_text="", usage={}, tools_call_name=["explore_memory"],
+                                           tools_call_args=[{"main_context": 0, "read": ["E|message:1"]}],
+                                           tools_call_ids=["pre-read"])
+                return SimpleNamespace(completion_text="未核准的排队草稿", usage={})
+            self.assertEqual(visible_turn(agent.request_context, 0)["text"], "刚发出的上一条回答")
+            if changed:
+                self.assertIn("另一个问题", messages[0]["content"])
+                self.assertNotIn("未核准的排队草稿", str(messages))
+                return SimpleNamespace(completion_text="本轮背景", usage={})
+            if use_tool:
+                self.assertEqual(messages[-3]["tool_call_id"], "pre-read")
+                self.assertIn("pending", messages[-3]["content"])
+            self.assertIn("刚发出的上一条回答", messages[-2]["content"])
+            packet = json.loads(messages[0]["content"])
+            self.assertEqual(packet["请求信息"]["speaker"], "1002")
+            return SimpleNamespace(completion_text="本轮背景", usage={})
+
+        with patch.object(plugin_module.ModelSession, "_model_turn", new=model_turn):
+            prev = asyncio.create_task(preceding())
+            try:
+                await asyncio.wait_for(locked.wait(), 2)
+                self.embedder.query.assert_not_called()
+                await asyncio.wait_for(asyncio.create_task(next_turn()), 5)
+            finally:
+                release.set()
+                await prev
+        self.assertEqual([c.args[0] for c in self.embedder.query.await_args_list],
+                         [" 问后续", "另一个问题"] if changed else [" 问后续"])
+        await asyncio.sleep(0)  # Run the event owner tasks' done callbacks.
+        self.assertFalse(self.plugin.previews or self.plugin.waiting)
 
     async def test_retired_group_fails_before_provider_or_injection(self):
         seed_previous_group(self.plugin)

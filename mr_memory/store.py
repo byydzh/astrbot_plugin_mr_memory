@@ -679,6 +679,16 @@ class Store:
         return self.profiles.pool(capacity, now=now)
 
     @_serialized
+    def waiting_input(self, current, capacity):
+        """Only use already captured group messages and today's existing roster."""
+        source = current.get("source_key") or f"{current['platform_id']}|{self.umo}|{current['message_id']}"
+        row = self.db.execute("""SELECT m.id,p.members_json FROM messages m
+            JOIN mr_member_pool p ON p.umo=m.umo WHERE m.source_key=? AND m.sender_id=?
+            AND m.is_deleted=0 AND p.day=? AND p.capacity=?""",
+            (source, current["sender_id"], time.strftime("%Y-%m-%d"), capacity)).fetchone()
+        return (row[0], json.loads(row[1])) if row else None
+
+    @_serialized
     def search_messages(self, terms: Iterable[str] = (), participant_id: int | None = None,
                         start_at: int | None = None, end_at: int | None = None, limit: int = 20,
                         *, sender_id: str | None = None, related_account_id: str | None = None,

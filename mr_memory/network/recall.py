@@ -281,15 +281,20 @@ def visible_turn(context, back):
     return {"role": item.get("role"), "text": prose(content, 900) if isinstance(content, str) else ""}
 
 
-async def reconstruct(agent, current, recent):
+async def reconstruct(agent, current, recent, *, waiting=None):
     start = time.monotonic()
     result = ReconstructionResult()
     if not agent.embedder:
         raise RuntimeError("四区回忆需要启用当前群的向量编码器")
-    async with asyncio.timeout(agent.timeout_seconds), AsyncExitStack() as resources:
+    async with asyncio.timeout(agent.timeout_seconds) as deadline, AsyncExitStack() as resources:
         model = agent.embedder.model_id
+        if waiting:
+            from .waiting import fingerprint, watermark
+            request_key = fingerprint(agent, current, recent)
+            mark = await snapshot(agent.store, watermark)
         v = await agent.embedder.query(prose(current.get("question") or current.get("plain_text") or "群聊", 2400))
-        await asyncio.to_thread(agent.store.bind_network_space, model, agent.embedder.dimensions)
+        if not waiting:
+            await asyncio.to_thread(agent.store.bind_network_space, model, agent.embedder.dimensions)
         packet = await snapshot(agent.store, locate, model, [v], current, recent,
                                 getattr(agent, "member_accounts", ()))
         roster = packet.pop("_roster", [])
@@ -352,7 +357,11 @@ async def reconstruct(agent, current, recent):
             raw = (await snapshot(agent.store, lookup, request, embeddings, model, cutoff)
                    if any(request.get(k) for k in ("queries", "walk", "read", "people")) else {})
             if "main_context" in request:
-                raw["main_context"] = visible_turn(getattr(agent, "request_context", None), request["main_context"])
+                if waiting and not waiting.adopted:
+                    waiting.context_offsets.add(request["main_context"])
+                    raw["main_context"] = {"status": "pending", "offset": request["main_context"]}
+                else:
+                    raw["main_context"] = visible_turn(getattr(agent, "request_context", None), request["main_context"])
             photos = {}
             if vision:
                 for key in request.get("images", [])[:2]:
@@ -363,6 +372,18 @@ async def reconstruct(agent, current, recent):
             return raw, photos
 
         for i in range(1, agent.max_turns + 1):
+            if waiting and i == 2:
+                # No read transaction or worker is held across the session wait.
+                suspended = time.monotonic()
+                deadline.reschedule(None)
+                aligned = await waiting.align(request_key, mark)
+                if aligned is None:
+                    return None
+                agent, update = aligned
+                start += time.monotonic() - suspended
+                deadline.reschedule(asyncio.get_running_loop().time() + agent.timeout_seconds
+                                    - (time.monotonic() - start))
+                conv.append({"role": "user", "content": update})
             now = time.monotonic()
             elapsed = now - start
             remaining = agent.timeout_seconds - elapsed
@@ -372,6 +393,8 @@ async def reconstruct(agent, current, recent):
                      "elapsed_s": int(elapsed), "remaining_s": max(0, int(remaining))}
             note = (" 这是本轮最后一次调用，禁止再调用任何工具。请直接用自然语言交付最终背景，"
                     "确实无可补充时只答「无可补充」。") if last else ""
+            if waiting and i == 1:
+                note += " 主会话还有上一条回答未写回。先独立预查本题，暂勿调用 main_context，随后核对最新前文。"
             conv.append({"role": "user", "content": "resource_state " + packed(state) + note})
             # Reuse the exploration tool configuration first. A rejected closing
             # response is charged and traced, but never executed or added to history.
@@ -395,6 +418,11 @@ async def reconstruct(agent, current, recent):
                     raise ValueError("收尾轮硬禁用工具后仍" + reason)
                 await agent._emit("retry", "收尾轮未交付，硬禁用工具重试一次", turn=i, reason=reason)
             last_latency = time.monotonic() - now
+            if waiting and i == 1 and not calls:
+                # A pre-lock answer is a draft, never a deliverable.
+                if text:
+                    conv.append({"role": "assistant", "content": text})
+                continue
             if not calls:
                 if not text:
                     conv.append({"role": "user", "content": "没有收到可交付正文，请直接写给前台。"})

@@ -32,7 +32,7 @@ from .mr_memory.request_context import RequestContext
 from .mr_memory.profiles import parse_profile_changes
 from .mr_memory.history import HistoryRecovery
 from .mr_memory.handoff import request_clock
-from .mr_memory.prompt_view import compact_members, member_updates, prepend_directory, request_view
+from .mr_memory.prompt_view import compact_members, directory_prefix, member_updates, prepend_directory, request_view
 from .mr_memory.identity import IdentityBindings, import_unlearned_messages
 from .mr_memory.message_context import from_event as message_context
 
@@ -147,6 +147,9 @@ class MrMemoryPlugin(Star):
         self.learning_locks: dict[str, asyncio.Lock] = {}
         self.tasks: set[asyncio.Task] = set()
         self.requests: set[asyncio.Task] = set()
+        self.waiting = {}
+        self.previews = {}
+        self.preview_gate = asyncio.Lock()
         self.observed_events = weakref.WeakSet()
         self.last_result: dict[str, dict] = {}
         self.learning_status: dict[str, dict] = {}
@@ -259,7 +262,7 @@ class MrMemoryPlugin(Star):
     async def bind_scope(self, current, legacy):
         legacy.require_network()
         async with self.identity_lock, self.open_lock:
-            if self.requests or any(lock.locked() for key, lock in self.learning_locks.items()
+            if self.requests or self.previews or any(lock.locked() for key, lock in self.learning_locks.items()
                                     if key in {current.umo, legacy.umo}):
                 raise ValueError("这两个群有记忆任务正在运行，请在任务结束后再执行接续")
             if not legacy.umo.rsplit(":", 1)[-1].isdigit():
@@ -455,6 +458,83 @@ class MrMemoryPlugin(Star):
         except Exception as exc:
             logger.warning("MR: current group roster unavailable: %s", type(exc).__name__)
 
+    @filter.on_waiting_llm_request(priority=-1100)
+    async def prepare_waiting_query(self, event: AstrMessageEvent) -> None:
+        if (self.stopping or not self.allowed(event) or not self.config["local_serving_enabled"]
+                or not self.config["embedding_enabled"] or not self.config["capture_enabled"]
+                or self.config["max_loop_steps"] < 2):
+            return
+        origin = event.unified_msg_origin
+        active = self.waiting.setdefault(origin, {})
+        if event in active:
+            return
+        previous = next(reversed(active.values()), None)
+        active[event] = asyncio.Event()
+
+        def finished(_):
+            # The host can also stop or skip the event without calling on_llm_request.
+            active.pop(event).set()
+            if not active:
+                self.waiting.pop(origin, None)
+            preview = self.previews.pop(event, None)
+            if preview:
+                preview.task.cancel()
+
+        asyncio.current_task().add_done_callback(finished)
+        if not previous:
+            return
+        request = event.get_extra("provider_request")
+        if request is not None:
+            prompt = request.prompt
+        else:
+            config = self.context.get_config(umo=origin)
+            prefix = config.get("provider_settings", {}).get("wake_prefix", "")
+            for wake in config.get("wake_prefix", ()):
+                prefix = prefix.removeprefix(wake)
+            if not event.message_str or not event.message_str.startswith(prefix):
+                return
+            prompt = event.message_str[len(prefix):]
+        if not prompt:
+            return
+        from .mr_memory.network.waiting import WaitingRecall
+        preview = self.previews[event] = WaitingRecall()
+        preview.task = self.spawn(self._preview(previous, preview, event, prompt))
+
+    async def _preview(self, previous, preview, event, prompt):
+        # Wait for the preceding MR pass. Only one speculative reader may own a draft.
+        await previous.wait()
+        async with self.preview_gate:
+            if self.stopping or preview.resume.done():
+                return None
+            preview.started = True
+            try:
+                from .mr_memory.network.recall import reconstruct
+                store = self.stores.get(self.identities.canonical(event.unified_msg_origin))
+                if not store or not store.network_enabled or store.vector_cache is None:
+                    return None
+                current = self._current(event, store, prompt, time.time())
+                saved = await asyncio.to_thread(store.waiting_input, current, self.config["member_prefix_capacity"])
+                if not saved:
+                    return None
+                current["id"], members = saved
+                current["content"] = await asyncio.to_thread(store.resolve_quotes, current["content"], current["platform_id"])
+                current["bot_id"] = str(event.get_self_id() or "")
+                await self._participants(store, current)
+                recent = await asyncio.to_thread(store.recent, limit=int(self.config.get("recent_messages", 24)),
+                                                 before=current["sent_at"] + 1)
+                agent = self.agent(store)
+                links = getattr(store, "identity_links", {})
+                agent.member_prefix = self._prefix(current, directory_prefix(members, links))
+                agent.member_accounts = [m["uid"] for m in members]
+                agent.trace = preview
+                current["request_context"] = request_view(current, members, links)
+                return await reconstruct(agent, current, recent, waiting=preview)
+            except Exception as exc:
+                if preview.adopted:
+                    raise
+                logger.warning("MR: discarded queued pre-read (%s)", type(exc).__name__)
+                return None
+
     @filter.on_llm_request()
     async def inject_subconscious_memory(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         if self.stopping:
@@ -465,21 +545,13 @@ class MrMemoryPlugin(Star):
             await task
         finally:
             self.requests.discard(task)
+            done = self.waiting.get(event.unified_msg_origin, {}).get(event)
+            if done:
+                done.set()
 
-    async def reconstruct_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
-        if not self.allowed(event):
-            return
-        if self.config["capture_enabled"]:
-            self.observe_sends(event)
-        if not self.config["local_serving_enabled"]:
-            return
-        started = time.perf_counter()
-        started_at = time.time()
-        store = await self.store_for(event)
+    def _current(self, event, store, prompt, started_at):
         current = self.for_store(self.message(event), store)
-        current["question"] = req.prompt or current["plain_text"]
-        main_context = RequestContext(req)
-        current["main_context"] = main_context.directory()
+        current["question"] = prompt or current["plain_text"]
         # AstrBot's request role is independent of the platform's group roster.
         # Give both models the live value rather than asking memory to infer it.
         # This role is not a claim that every tool is available or authorized.
@@ -494,6 +566,34 @@ class MrMemoryPlugin(Star):
                 "memory_scope": store.umo,
             }
         current["clock"] = request_clock(started_at, current["sent_at"])
+        return current
+
+    @staticmethod
+    async def _participants(store, current):
+        account_ids = {current["sender_id"], current["bot_id"]}
+        account_ids.update(str(part.get("account_id") or part.get("sender_id") or "")
+                           for part in current["content"] if part["type"] in {"mention", "reply"})
+        current["participants"] = await asyncio.to_thread(store.members, account_ids=sorted(account_ids - {""}))
+
+    @staticmethod
+    def _prefix(current, prefix):
+        if 'platform_context' in current['astrbot_runtime']:
+            prefix += '\nQQ官方接口不提供完整群名册或掉线历史补拉；OpenID与QQ号以表中ids关联。'
+        return prefix
+
+    async def reconstruct_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        if not self.allowed(event):
+            return
+        if self.config["capture_enabled"]:
+            self.observe_sends(event)
+        if not self.config["local_serving_enabled"]:
+            return
+        started = time.perf_counter()
+        started_at = time.time()
+        store = await self.store_for(event)
+        current = self._current(event, store, req.prompt, started_at)
+        main_context = RequestContext(req)
+        current["main_context"] = main_context.directory()
         payload = {"status": "cancelled", "question": current["question"], "request_id": current["message_id"]}
         trace = RunTrace(store, "foreground", started_at, payload)
         await trace.start()
@@ -515,17 +615,12 @@ class MrMemoryPlugin(Star):
             if not cached_roster:
                 await roster_task
                 cached_roster = await asyncio.to_thread(store.roster)
-            account_ids = {current["sender_id"], current["bot_id"]}
-            account_ids.update(str(part.get("account_id") or part.get("sender_id") or "")
-                               for part in current["content"] if part["type"] in {"mention", "reply"})
-            current["participants"] = await asyncio.to_thread(store.members, account_ids=sorted(account_ids - {""}))
+            await self._participants(store, current)
             current["bot_name"] = next((person["name"] for person in current["participants"]
                                         if person["account_id"] == current["bot_id"]), "")
             current["roster_fetched_at"] = cached_roster.get("fetched_at") if cached_roster else None
             pool = await asyncio.to_thread(store.member_pool, self.config["member_prefix_capacity"])
-            prefix = pool['prefix']
-            if 'platform_context' in current['astrbot_runtime']:
-                prefix += '\nQQ官方接口不提供完整群名册或掉线历史补拉；OpenID与QQ号以表中ids关联。'
+            prefix = self._prefix(current, pool['prefix'])
             req.system_prompt = prepend_directory(req.system_prompt or '', prefix)
             await trace.emit("input", "已提供活跃群友资料", prefix_members=len(pool["account_ids"]),
                              prefix_chars=len(prefix), refresh_day=pool["day"], account_ids=pool["account_ids"],
@@ -555,7 +650,22 @@ class MrMemoryPlugin(Star):
                              if key not in ('astrbot_runtime', 'clock', 'participants', 'roster_fetched_at')}
             model_current['request_context'] = view
             from .mr_memory.network.recall import reconstruct
-            result = await reconstruct(agent, model_current, recent)
+            preview = self.previews.pop(event, None)
+            result = None
+            if preview and preview.started and not preview.resume.done():
+                self.tasks.discard(preview.task)  # The foreground request now owns cancellation.
+                preview.resume.set_result((agent, model_current, recent))
+                try:
+                    async with asyncio.timeout(agent.timeout_seconds):
+                        result = await preview.task
+                except TimeoutError:
+                    if preview.adopted:
+                        raise
+                agent.timeout_seconds = float(self.config["local_serving_timeout_seconds"]) - (time.perf_counter() - started)
+            elif preview:
+                preview.task.cancel()
+            if result is None:
+                result = await reconstruct(agent, model_current, recent)
             payload.update(asdict(result))
             self.last_result[store.umo] = {"status": result.status, "seconds": result.elapsed_ms / 1000,
                                          "usage": result.usage, "tools": [call["name"] for call in result.tool_calls]}
@@ -811,6 +921,8 @@ class MrMemoryPlugin(Star):
                              "_mr_update_input_context"):
                     delattr(event, name)
         self.observed_events.clear()
+        self.previews.clear()
+        self.waiting.clear()
         for task in list(self.tasks):
             task.cancel()
         if self.tasks:
