@@ -77,7 +77,7 @@ def node(net, key, preview=False, *, times=None):
         if attachments := media_types(json.loads(hit[5])):
             item["media"] = attachments
     if preview:
-        item["preview"] = prose(item.pop("body"), 125)
+        item["preview"] = prose(item.pop("body"), 220)
     else:
         item["body"] = prose(item["body"])
     return item
@@ -113,6 +113,9 @@ def search(net, vectors, model, count, people=(), *, both=False, cache=None):
         return (heaps, directed) if both else heaps
     qs = np.asarray(vectors, dtype="<f4")
     expected = db.execute("SELECT model,dimensions FROM network_scope").fetchone()
+    if expected and tuple(expected) == ("", 0) and not db.execute(
+            "SELECT 1 FROM network_vector LIMIT 1").fetchone():
+        return (heaps, directed) if both else heaps
     if qs.ndim != 2 or not expected or tuple(expected) != (model, qs.shape[1]) or not np.isfinite(qs).all():
         raise ValueError("查询向量与群库的模型、维度不匹配或含有非有限值")
     dimensions = qs.shape[1]
@@ -168,7 +171,22 @@ def locate(store, model, vectors, current, recent, member_accounts=()):
     times = recall_times(net.db)
     who, handles = actors(store, current, recent)
     initial, directed = search(net, vectors, model, 2, who, both=True, cache=getattr(store, "vector_cache", None))
-    seeds = dict.fromkeys(p["id"] for p in net.openings(who, per_actor=2, limit=4, recall_clock=True))
+    targets = [(current.get("reply_to_message") or {}).get("sender_id")]
+    targets.extend(p.get("account_id") or p.get("qq") or p.get("sender_id")
+                   for p in current.get("content") or [] if isinstance(p, dict)
+                   and p.get("type") in ("mention", "at", "reply"))
+    targets = [handles[str(a)] for a in targets if a and str(a) in handles]
+    bot = handles.get(str(current.get("bot_id", "")))
+    if not targets and bot:
+        targets = [bot]
+    sender_id = current.get("sender_id")
+    seeds = dict.fromkeys(p["id"] for p in net.openings(
+        who,
+        per_actor=2,
+        limit=4,
+        recall_clock=True,
+        targets=targets if (sender_id is not None and str(sender_id) in handles) else (),
+    ))
     for hits in initial.values():
         seeds.update(dict.fromkeys(hits))
     for hits in directed.values():
@@ -184,20 +202,27 @@ def locate(store, model, vectors, current, recent, member_accounts=()):
             latest.append(row[0])
             seeds[row[0]] = None
 
-    # Keep the seed lanes intact. Each hop contributes at most one new link per region.
     front = list(seeds)
     paths = []
     for depth in range(1, 4):
-        new = {}
+        choices = {}
         for address in front:
-            for link in net.walk(address, size=6):
-                key = link["id"]
-                if (link["active"] and key not in seeds and key[0] not in new
-                        and link["status"] not in ("RETRACTED", "SUPERSEDED", "INVALIDATED")):
-                    new[key[0]] = link
-                    seeds[key] = None
-                    paths.append([depth, link["src"], link["dst"], link["rel"], link["bin"]])
-        front = [link["id"] for link in new.values() if link["bin"] != "negative"]
+            for link in net.walk(address, size=32):
+                if link["active"] and link["id"] not in seeds:
+                    choices.setdefault(link["id"], []).append(link)
+        def priority(link):
+            return (link["rel"] != "adjacent", link["direct"], link["bin"] != "inside")
+        best = {k: max(v, key=priority) for k, v in choices.items()}
+        regions, front = set(), []
+        for _ in range(min(4, len(best))):
+            key = max(best, key=lambda k: (best[k]["rel"] != "adjacent", k[0] not in regions,
+                                            len(choices[k]), priority(best[k]), best[k]["revision"]))
+            link = best.pop(key)
+            regions.add(key[0])
+            seeds[key] = None
+            paths.append([depth, link["src"], link["dst"], link["rel"], link["bin"]])
+            if link["bin"] != "negative":
+                front.append(key)
         if not front:
             break
 
@@ -293,8 +318,6 @@ async def reconstruct(agent, current, recent, *, waiting=None):
             request_key = fingerprint(agent, current, recent)
             mark = await snapshot(agent.store, watermark)
         v = await agent.embedder.query(prose(current.get("question") or current.get("plain_text") or "群聊", 2400))
-        if not waiting:
-            await asyncio.to_thread(agent.store.bind_network_space, model, agent.embedder.dimensions)
         packet = await snapshot(agent.store, locate, model, [v], current, recent,
                                 getattr(agent, "member_accounts", ()))
         roster = packet.pop("_roster", [])

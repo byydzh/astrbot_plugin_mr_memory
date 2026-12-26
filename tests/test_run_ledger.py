@@ -1,5 +1,6 @@
 import asyncio
 import json
+import pytest
 from unittest.mock import AsyncMock
 
 from mr_memory.store import Store
@@ -100,9 +101,13 @@ def test_archived_understanding_and_reflection_are_readable_without_experimental
         before = store.db.total_changes
         console = object.__new__(Console)
         console.get_store = AsyncMock(return_value=store)
-        archived = asyncio.run(console.memory("test", "understanding", 9))
+        # A numeric archive id must not enter the live four-region endpoint.
+        with pytest.raises(FileNotFoundError):
+            asyncio.run(console.memory("test", "understanding", 9))
+        archived = store.memory("understanding", 9)
         assert archived["content"] == "当时的解释"
-        assert archived["experiences"]["items"][0]["available_memories"][0]["id"] == 9
+        experiences = store.cognition.archived_experiences({"kind":"understanding","id":9})
+        assert experiences["items"][0]["available_memories"][0]["id"] == 9
         assert store.cognition.archived_workspace()["active"][0]["memory"]["attention"]["reason"] == "旧关注"
         assert store.reflections.get(9)["content"] == "当时的解释"
         assert store.db.total_changes == before

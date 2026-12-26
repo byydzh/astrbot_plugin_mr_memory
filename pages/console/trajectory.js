@@ -3,8 +3,11 @@
   "use strict";
   const phases = {
     input: "接收输入",
+    graph: "定位检索入口",
     readiness: "准备记忆",
     model: "模型调用",
+    tool: "查阅记忆网络",
+    inspect: "按请求查旧",
     read: "搜索与阅读",
     write: "保存理解",
     index: "更新索引",
@@ -392,6 +395,8 @@
       this.root = node("div", null, "trajectory");
       this.meta = node("p", null, "meta");
       this.intro = node("div", null, "trajectory-intro");
+      this.graphHost = node("div", null, "trajectory-graph-host");
+      this.runGraph = root.MRRunGraph ? new root.MRRunGraph.RunGraphPanel(this.graphHost, helpers) : null;
       this.note = node("p", null, "trajectory-note");
       this.flow = node("nav", null, "trajectory-flow");
       this.flow.setAttribute("aria-label", "已发生的状态路径");
@@ -433,6 +438,7 @@
       this.root.append(
         this.meta,
         this.intro,
+        this.graphHost,
         this.note,
         this.flow,
         this.controls,
@@ -469,13 +475,15 @@
           input?.data.message_count ??
           input?.data.messages?.length ??
           input?.data.input?.messages?.length;
+        const changed = run.changes?.length ?? run.written_count;
+        const subtitle =
+          count != null
+            ? `${count} 条群聊消息`
+            : changed != null
+            ? `${changed} 项图节点变更${run.edges?.length ? ` · ${run.edges.length} 条边变更` : ""}`
+            : "消息数量未记录";
         this.intro.append(
-          node(
-            "h3",
-            `${this.helpers.kind(run.kind)} · ${
-              count == null ? "消息数量未记录" : `${count} 条群聊消息`
-            }`
-          ),
+          node("h3", `${this.helpers.kind(run.kind)} · ${subtitle}`),
           node(
             "p",
             run.kind === "feedback"
@@ -550,6 +558,10 @@
         [...this.timeline.querySelectorAll("button")]
           .find((item) => item.dataset.stepId === active)
           ?.focus({ preventScroll: true });
+      if (this.runGraph) {
+        this.runGraph.update(run, this.steps);
+        if (this.selected) this.runGraph.syncStep(this.selected);
+      }
       this.renderSelected();
       if (this.follow && prior !== this.selected)
         this.timeline
@@ -610,6 +622,7 @@
     select(id, follow = false) {
       this.selected = id;
       this.follow = follow;
+      if (this.runGraph) this.runGraph.syncStep(id);
       this.update(this.run);
     }
     move(delta) {

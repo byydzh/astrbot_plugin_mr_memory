@@ -1,5 +1,6 @@
 """Incremental writes and inspection against the migrated Plan D address space."""
 
+import math
 import hashlib
 import json
 import sqlite3
@@ -28,29 +29,36 @@ class Network:
             )
         ]
 
-    def openings(self, actors, per_actor=4, limit=16, *, recall_clock=False):
+    def openings(self, actors, per_actor=4, limit=16, *, recall_clock=False, targets=()):
         order = "mr_recency(n.id,n.at)" if recall_clock else "n.at"
-        pages = []
-        matched = set()
-        for actor in dict.fromkeys(actors):
+        actors = list(dict.fromkeys(actors))
+        if not actors:
+            return []
+        groups = {a: set(self.bindings(a)) for a in dict.fromkeys([*actors, *targets])}
+        other = {uid for a in targets for uid in groups[a]} - groups[actors[0]]
+        pages, matched = [], set()
+        for actor in actors:
             if actor in matched:
                 continue
-            group = self.bindings(actor)
+            group = groups[actor]
             matched.update(group)
-            items = {}
-            for uid in group:
-                rows = self.db.execute(
-                    f"""select n.id,n.kind,n.body,n.at,n.revision from subject s
-                    join node n on n.id=s.id where s.account=? and substr(s.id,1,2)='S|' and n.status='ACTIVE'
-                    order by {order} desc,n.id limit ?""",
-                    (uid, per_actor),
-                )
-                for r in rows:
-                    items[r[0]] = {"id": r[0], "kind": r[1], "preview": r[2][:200], "revision": r[4]}
-            if items:
-                pages.append(list(items.values()))
+            # Fetch the actor's S rows once, regardless of the number of bound accounts.
+            rows = self.db.execute(f"""SELECT DISTINCT n.id,n.kind,n.body,n.revision,n.subjects,
+                {order},(SELECT count(*) FROM edge e WHERE e.src=n.id AND e.rel IN
+                  ('backed_by','witness','interprets','grounded_in','anchor','inherits')
+                  AND EXISTS(SELECT 1 FROM node w WHERE w.id=e.dst AND w.status='ACTIVE'))
+                FROM subject s JOIN node n ON n.id=s.id
+                WHERE s.account IN ({','.join('?' for _ in group)}) AND s.id GLOB 'S|*'
+                AND n.status='ACTIVE'""", tuple(group))
+            items = []
+            for key, kind, body, rev, people, stamp, count in rows:
+                pair = actor == actors[0] and bool(other.intersection(json.loads(people)))
+                # Logarithmic evidence and revision credit; a heavily cited S can still age out.
+                merit = (stamp or 0) / 86400 + math.log2(rev * (1 + count))
+                items.append(((pair, merit, key), dict(id=key, kind=kind, preview=body[:220], revision=rev)))
+            pages.append([v for _, v in sorted(items, reverse=True)[:per_actor]])
         result = {}
-        for i in range(max(map(len, pages), default=0)):
+        for i in range(per_actor):
             for page in pages:
                 if i < len(page):
                     result[page[i]["id"]] = page[i]
@@ -64,7 +72,13 @@ class Network:
         r = self.db.execute("select * from node where id=?", (key,)).fetchone()
         if not r or r["status"] == "INVALIDATED":
             return None
-        return dict(r) | {"subjects": json.loads(r["subjects"])}
+        node = dict(r) | {"subjects": json.loads(r["subjects"])}
+        if r["status"] in ("HISTORICAL","SUPERSEDED"):
+            prev = self.db.execute("SELECT previous FROM change WHERE id=? AND revision=?",
+                                   (key,r["revision"])).fetchone()
+            node["historical_links"] = (json.loads(prev[0] or "{}").get("links") if prev else None) or [
+                list(e) for e in self.db.execute("SELECT src,dst,rel FROM edge_basis WHERE src=?", (key,))]
+        return node
 
     def walk(self, key, start=0, size=12):
         # Stored direction and availability travel with each edge, including source-only links.
@@ -81,9 +95,9 @@ class Network:
             (key, key, min(32, max(1, size)), max(0, start)),
         )
         return [
-            {k: v for k, v in dict(r).items() if k != "body"} | {"preview": r["body"][:180]}
+            {k: v for k, v in dict(r).items() if k != "body"} | {"preview": r["body"][:220]}
             for r in rows
-            if r["id"] not in self.withdrawn
+            if r["id"] not in self.withdrawn and r["status"] != "RETRACTED"
         ]
 
     def apply(self, batch, at, material, old, output):
@@ -173,7 +187,7 @@ class Network:
                 if any(not isinstance(a, str) or not a.strip() for a in subjects):
                     raise ValueError("Invalid subject account")
                 status = op.get("status", "ACTIVE")
-                if status not in ("ACTIVE", "QUARANTINED", "RETRACTED", "CONFLICTED"):
+                if status not in ("ACTIVE", "QUARANTINED", "RETRACTED", "CONFLICTED", "HISTORICAL"):
                     raise ValueError("Invalid status")
                 rev = existing["revision"] + 1 if existing else 1
                 self.db.execute(
@@ -197,6 +211,8 @@ class Network:
                 )
                 self.db.execute("delete from subject where id=?", (key,))
                 self.db.executemany("insert into subject values(?,?)", [(u, key) for u in subjects])
+                if status in ("RETRACTED", "HISTORICAL"):
+                    basis = []
                 for b in basis:
                     self._link(key, aliases.get(b, b), "formed_from", at, True)
                 aliases[addr] = key

@@ -63,7 +63,7 @@ class RecallEvidence:
                         row = ({k: v for k, v in row.items() if k != "preview"}
                                if key.startswith("walk:") else row["id"])
                     elif "preview" in row:
-                        row = {**row, "preview": prose(row["preview"], 200)}
+                        row = {**row, "preview": prose(row["preview"], 220)}
                     if fits(row):
                         result.append(row)
                         self.previews.add(version)

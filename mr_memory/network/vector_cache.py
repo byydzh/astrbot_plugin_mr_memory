@@ -44,10 +44,10 @@ def install(db):
 
 
 _UPPER = """SELECT n.id,v.vector,NULL FROM network_vector v JOIN node n ON n.id=v.id
-    WHERE n.revision=v.revision AND n.status IN ('ACTIVE','QUARANTINED','CONFLICTED')"""
+    WHERE n.revision=v.revision AND n.status IN ('ACTIVE','CONFLICTED')"""
 _RAW = """SELECT n.id,m.vector,m.dimensions FROM memory_embeddings m JOIN node n ON n.id='E|message:'||m.owner_key
     WHERE m.umo=(SELECT umo FROM network_scope) AND m.owner_type='message' AND m.model=?
-    AND n.status IN ('ACTIVE','QUARANTINED','CONFLICTED')"""
+    AND n.status IN ('ACTIVE','CONFLICTED')"""
 _ALL = _UPPER + " UNION ALL " + _RAW
 _ONE = _UPPER + " AND v.id=? UNION ALL " + _RAW + " AND m.owner_key=?"
 

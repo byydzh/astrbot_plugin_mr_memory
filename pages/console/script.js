@@ -322,6 +322,7 @@ function applyTheme(theme) {
     /* ignore */
   }
   graphEngine?.draw();
+  state.runDetail?.view?.runGraph?.draw();
 }
 
 (function initTheme() {
@@ -1349,6 +1350,7 @@ function detailCurrent(ticket) {
 }
 
 function runHelpers() {
+  const scope = state.scope;
   return {
     date,
     duration,
@@ -1361,6 +1363,36 @@ function runHelpers() {
         if (state.runDetail) await refreshRunDetail(state.runDetail);
       }),
     kind: (kind) => kinds[kind] || kind || "调用",
+    fetchNode: async (addr) => {
+      if (!scope || !addr) return null;
+      return api(path(memoryEndpoint("node", addr), scope));
+    },
+    fetchNeighbors: async (addr) => {
+      if (!scope || !addr) return null;
+      return api(path("graph", scope), { id: addr, limit: 60 });
+    },
+    fetchBackbone: async () => {
+      if (!scope) return null;
+      return api(path("graph", scope), { view: "backbone", limit: 120 });
+    },
+    openInStarMap: (focusNodeId, runSubgraph, runId) =>
+      attempt(async () => {
+        if ($("detail").open) $("detail").close();
+        setTab("memory");
+        await resetGraphToOverview();
+        if (graphEngine && runSubgraph?.nodes?.length) {
+          graphEngine.mergeData(runSubgraph, focusNodeId || runSubgraph.nodes[0].key);
+          const targetKey = focusNodeId || runSubgraph.nodes[0].key;
+          if (targetKey && graphEngine.nodeMap.has(targetKey)) {
+            graphEngine.selectedKey = targetKey;
+            graphEngine.flyToNode(targetKey);
+            const node = graphEngine.nodeMap.get(targetKey);
+            if (node) await inspectNode(node);
+          }
+          updateGraphCaption();
+          notice(`已在星图中叠加调用 #${runId || ""} 的 ${runSubgraph.nodes.length} 个节点`);
+        }
+      }),
   };
 }
 
@@ -3172,6 +3204,13 @@ $("reset-conversation").addEventListener("click", async () => {
     control.disabled = !state.scope;
     control.textContent = "清理主会话";
   }
+});
+
+$("expand-detail")?.addEventListener("click", () => {
+  const dlg = $("detail");
+  const expanded = dlg.classList.toggle("expanded");
+  $("expand-detail").textContent = expanded ? "⤡ 还原" : "⤢ 全屏";
+  setTimeout(() => state.runDetail?.view?.runGraph?.resize(), 30);
 });
 
 $("platform-migration").addEventListener("toggle", () => {

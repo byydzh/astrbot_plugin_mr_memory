@@ -2,13 +2,20 @@
 
 import itertools
 import json
-from types import SimpleNamespace
 
 import numpy as np
 
 from .typed import AlignedGraph
 
-SCHEMA = """
+SUPPORT = """
+CREATE TABLE IF NOT EXISTS edge_support(
+ owner TEXT NOT NULL,owner_rev INTEGER NOT NULL,src TEXT NOT NULL,dst TEXT NOT NULL,rel TEXT NOT NULL,
+ PRIMARY KEY(owner,owner_rev,src,dst,rel)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS edge_support_edge ON edge_support(src,dst,rel);
+CREATE INDEX IF NOT EXISTS edge_support_owner ON edge_support(owner,owner_rev);
+"""
+
+SCHEMA = SUPPORT + """
 CREATE TABLE IF NOT EXISTS node(id TEXT PRIMARY KEY,region TEXT,kind TEXT,body TEXT,at INTEGER,subjects TEXT,status TEXT,revision INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS edge(src TEXT,dst TEXT,rel TEXT,bin TEXT,w REAL,strength INTEGER,at INTEGER,active INTEGER DEFAULT 0,direct INTEGER DEFAULT 0,PRIMARY KEY(src,dst,rel)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS incoming ON edge(dst,active);
@@ -77,6 +84,12 @@ def upgrade_vector_space(db, umo):
     def has_dimensions():
         return any(row[1] == "dimensions" for row in db.execute("PRAGMA table_info(network_scope)"))
 
+    if not any(r[1] == "graph_rev" for r in db.execute("PRAGMA table_info(network_scope)")):
+        db.executescript(SUPPORT)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not any(r[1] == "graph_rev" for r in db.execute("PRAGMA table_info(network_scope)")):
+                db.execute("ALTER TABLE network_scope ADD COLUMN graph_rev INTEGER NOT NULL DEFAULT 0")
     if has_dimensions():
         return
     with db:
@@ -108,30 +121,6 @@ def bind_vector_space(db, umo, model, dimensions):
         WHERE umo=? AND model IN ('',?) AND dimensions IN (0,?)""", (model, dimensions, umo, model, dimensions))
     if not updated.rowcount:
         raise ValueError(f"向量空间不匹配：群库 {tuple(current) if current else None}，编码器 {(model, dimensions)}")
-
-
-def upper_context(db, ops, ids, queries, raw):
-    from .consolidation import context
-
-    arrays = {region: ([], []) for region in "MSK"}
-    for k, blob in db.execute(
-        """SELECT v.id,v.vector FROM network_vector v JOIN node n
-             ON v.id=n.id AND v.revision=n.revision WHERE n.region IN ('M','S','K')
-             AND n.status='ACTIVE' AND NOT(n.region='K' AND n.kind IN ('episode','event','semantic')) ORDER BY n.id"""
-    ):
-        names, vec = arrays[k[0]]
-        names.append(k)
-        vec.append(np.frombuffer(blob, dtype="<f4"))
-    state = SimpleNamespace(
-        db=db,
-        net=opened(db),
-        idx=SimpleNamespace(arrays=arrays, overlay={}),
-        query_vectors=np.array(queries, dtype=np.float32),
-        rows=raw,
-    )
-    return context(
-        state, [{"accepted_plan": {"changes": ops}, "receipt": {"edits": [{"id": key} for key in ids]}}]
-    )
 
 
 def upsert_vectors(db, keys, vectors):

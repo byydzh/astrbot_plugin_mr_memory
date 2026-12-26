@@ -50,6 +50,9 @@ def test_replay_clock_never_becomes_an_update_time(scope):
         add_node(db, "K|old", "episode", 900)
         add_node(db, "S|live", "understanding", 200)
         add_node(db, "S|recorded", "understanding", 90)
+        # One latest S seed. The older recorded S is reachable by an actual link.
+        db.execute("""INSERT INTO edge(src,dst,rel,bin,active,direct)
+                      VALUES('S|live','S|recorded','interprets','inside',1,0)""")
         add_node(db, "E|message:1", "message", 100)
         db.execute("INSERT INTO edge(src,dst,rel) VALUES('M|old','E|message:1','source')")
         db.execute("INSERT INTO change(id,revision,at) VALUES('M|old',1,900)")

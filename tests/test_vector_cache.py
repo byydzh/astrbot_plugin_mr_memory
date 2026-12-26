@@ -60,7 +60,10 @@ def test_warm_snapshot_matches_sql_across_mutations(tmp_path, monkeypatch):
             db.execute("UPDATE node SET status='QUARANTINED' WHERE id='M|x'")
             db.execute("DELETE FROM subject WHERE id='K|z'")
             db.execute("DELETE FROM node WHERE id='K|z'")
-        assert compare() == {"M":["M|x"],"S":["S|y"],"E":[],"K":[]}
+        assert compare() == {"M":[],"S":["S|y"],"E":[],"K":[]}
+        with db:
+            db.execute("UPDATE node SET status='CONFLICTED' WHERE id='M|x'")
+        assert compare()["M"] == ["M|x"]
         with db:
             db.execute("UPDATE node SET status='RETRACTED' WHERE id='S|y'")
             db.executemany("INSERT INTO mr_vector_delta(id) VALUES('M|x')", [()] * 4400)

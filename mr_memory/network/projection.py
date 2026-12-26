@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import heapq
 
-DEAD = {"RETRACTED", "INVALIDATED", "SUPERSEDED"}
+DEAD = {"RETRACTED", "INVALIDATED", "SUPERSEDED", "HISTORICAL", "QUARANTINED"}
 
 
 def bucket(node, slot):
@@ -19,7 +19,8 @@ def capacity(node, slot):
 def month_ranks(db):
     groups = defaultdict(list)
     for a, b, ta, tb in db.execute("""select e.src,e.dst,a.at,b.at from edge e join node a on a.id=e.src
-      join node b on b.id=e.dst where e.bin='far' order by e.strength desc,e.at desc,e.src,e.dst,e.rel"""):
+      join node b on b.id=e.dst where e.bin='far' and a.status in ('ACTIVE','CONFLICTED')
+      and b.status in ('ACTIVE','CONFLICTED') order by e.strength desc,e.at desc,e.src,e.dst,e.rel"""):
         for u, t in ((a, tb), (b, ta)):
             groups[u, datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m")].append((a, b))
     ranks = {}
@@ -29,9 +30,12 @@ def month_ranks(db):
     return ranks
 
 
-def rank(e, far):
+def rank(e, far, primary):
     a, b, r, slot, d, s, t, on = e
-    return far.get((a, b), 0), -d, -s, -t, a, b, r
+    # Preserve a direct route to the original. Additional originals compete
+    # for free cross-region slots after the interpretation links.
+    repeat = slot == "cross" and r == "source" and b != primary(a)
+    return repeat, far.get((a, b), 0), -d, -s, -t, a, b, r
 
 
 COLUMNS = "src,dst,rel,bin,direct,strength,at,active"
@@ -42,7 +46,13 @@ def full(db, write=False):
     far = month_ranks(db)
     used = Counter()
     selected = set()
-    rows = sorted(db.execute("select " + COLUMNS + " from edge"), key=lambda e: rank(e, far))
+    rows = list(db.execute("select " + COLUMNS + " from edge"))
+    first = {}
+    for a, b, rel, slot, direct, strength, at, _ in rows:
+        if rel == "source" and slot == "cross":
+            score = (-direct, -strength, -at, b)
+            first[a] = min(score, first.get(a, score))
+    rows.sort(key=lambda e: rank(e, far, lambda a: first[a][-1]))
     changed = []
     for a, b, rel, slot, _, _, _, was in rows:
         x, y = (a, bucket(a, slot)), (b, bucket(b, slot))
@@ -94,10 +104,18 @@ def repair(db, touched, old_far):
     def alive(u):
         return db.execute("select status from node where id=?", (u,)).fetchone()[0] not in DEAD
 
+    @lru_cache(None)
+    def primary(a):
+        return db.execute(
+            """SELECT dst FROM edge WHERE src=? AND rel='source' AND bin='cross'
+            ORDER BY direct DESC,strength DESC,at DESC,dst LIMIT 1""",
+            (a,),
+        ).fetchone()[0]
+
     def queue(k):
         if k not in queued:
             queued.add(k)
-            heapq.heappush(heap, (rank(edges[k], far), k))
+            heapq.heappush(heap, (rank(edges[k], far, primary), k))
 
     for u in touched:
         for k in near(u):
@@ -113,7 +131,7 @@ def repair(db, touched, old_far):
             for u in (a, b):
                 lane = bucket(u, slot)
                 taken = sum(
-                    active[x] and bucket(u, edges[x][3]) == lane and rank(edges[x], far) < order
+                    active[x] and bucket(u, edges[x][3]) == lane and rank(edges[x], far, primary) < order
                     for x in near(u)
                 )
                 if taken >= capacity(u, lane):
@@ -126,6 +144,6 @@ def repair(db, touched, old_far):
         db.execute("update edge set active=? where src=? and dst=? and rel=?", (int(on), *k))
         for u in (a, b):
             for x in near(u):
-                if bucket(u, edges[x][3]) == bucket(u, slot) and rank(edges[x], far) > order:
+                if bucket(u, edges[x][3]) == bucket(u, slot) and rank(edges[x], far, primary) > order:
                     queue(x)
     return {"examined": examined, "changed": flips}

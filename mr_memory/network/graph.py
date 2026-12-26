@@ -2,6 +2,7 @@
 
 import json
 from .base import Network, packed
+from .support import advance, release, retire, support
 from .projection import month_ranks, repair, full
 
 L1 = {"episode", "event", "semantic"}
@@ -22,15 +23,17 @@ KINDS = {
 }
 
 
+NEGATIVE = ("limits", "counterexample", "local_veto", "corrects", "disputes")
+
+
 def prepare(db):
     db.execute("create index if not exists routing_far on edge(strength,at) where bin='far'")
-    # Explicit witness edges remain openable. Physical M/L1 source edges retain Plan D's bounded cross slots.
-    db.execute(
-        """update edge set bin='source_only' where bin<>'source_only' and
-      ((dst like 'E|message:%' and src not like 'E|%') or (src like 'E|message:%' and dst not like 'E|%'))
-      and not (rel='source' and dst like 'E|message:%' and src like 'M|%'
-               and exists(select 1 from node where id=edge.src and kind in ('episode','event','semantic')))"""
-    )
+    db.execute("UPDATE edge SET bin='negative' WHERE rel IN (?,?,?,?,?)", NEGATIVE)
+    db.execute("""UPDATE edge SET bin='source_only' WHERE bin<>'negative'
+        AND rel IN ('witness','backed_by') AND dst LIKE 'E|%'""")
+    db.execute("""UPDATE edge SET bin=CASE WHEN substr(src,1,1)=substr(dst,1,1)
+        THEN 'inside' ELSE 'cross' END WHERE bin='source_only'
+        AND NOT(rel IN ('witness','backed_by') AND dst LIKE 'E|%')""")
     return full(db, write=True)[1]
 
 
@@ -48,24 +51,25 @@ class Graph(Network):
             rel = ("source" if a[0] == "M" and kind in L1 else "witness") if raw else "grounded_in"
         slot = (
             "negative"
-            if negative or rel in ("limits", "counterexample", "local_veto")
+            if negative or rel in NEGATIVE
             else "cross" if a[0] != b[0] else "inside"
         )
-        upper_raw = (raw and a[0] != "E") or (a.startswith("E|message:") and b[0] != "E")
-        if upper_raw and not (rel == "source" and raw and a[0] == "M" and kind in L1):
+        if slot != "negative" and rel in ("witness", "backed_by") and b.startswith("E|"):
             slot = "source_only"
-        if rel == "bridge" and a[0] == b[0] == "M":
+        if slot != "negative" and rel == "bridge" and a[0] == b[0] == "M":
             slot = "far"
         weight, strength = (
             (0.6, 0)
             if rel == "adjacent"
-            else (1.0, 3) if rel in ("source", "REPLY_TO", "same_l1") else (0.85, 1)
+            else (1.0, 3) if rel in ("source", "REPLY_TO") else (0.85, 1)
         )
         self.db.execute(
             """insert into edge values(?,?,?,?,?,?,?,0,?) on conflict(src,dst,rel) do update set
-            strength=max(edge.strength,excluded.strength),at=max(edge.at,excluded.at),direct=max(edge.direct,excluded.direct)""",
+            bin=excluded.bin,strength=max(edge.strength,excluded.strength),at=max(edge.at,excluded.at),direct=max(edge.direct,excluded.direct)""",
             (a, b, rel, slot, weight, strength, at, int(direct and rel != "adjacent")),
         )
+
+        support(self.db, a, b, rel, getattr(self, "_owner", None))
 
     def apply(self, batch, at, material, old, ops):
         existing = self.db.execute("select 1 from batch where k=?", (batch,)).fetchone()
@@ -74,6 +78,10 @@ class Graph(Network):
         self.touched = set()
         far = month_ranks(self.db)
         with self.db:
+            for edge in ops["edges"]:
+                if edge.get("relation") == "same_l1" or all(edge[k].startswith("E|") for k in ("source", "target")):
+                    raise ValueError("Model relations require an interpretation and cannot create L1 mirrors")
+            former = {}
             for op in ops["changes"]:
                 prev = self.read(op["id"])
                 region = prev["region"] if prev else op.get("region")
@@ -82,32 +90,25 @@ class Graph(Network):
                     raise ValueError(f"Unknown or immutable {region}/{kind}")
                 if prev and region == "M" and (kind in L1) != (prev["kind"] in L1):
                     raise ValueError("Keep the shared L1 address; create an abstraction supported by it")
+                if prev:
+                    former[prev["id"]] = release(self.db, prev["id"], prev["revision"], self.touched)
             rec = super().apply(batch, at, material, old, ops)
             lookup = {op["id"]: e["id"] for op, e in zip(ops["changes"], rec["edits"], strict=True)}
-            mirrors = []
+            rec["retired"] = []
             for op, edit in zip(ops["changes"], rec["edits"], strict=True):
                 key = edit["id"]
                 self.touched.add(key)
                 if op.get("kind"):
                     self.db.execute("update node set kind=? where id=?", (op["kind"], key))
-                r = self.read(key)
-                if key[0] == "M" and r["kind"] in L1:
-                    twin = "K" + key[1:]
-                    old_twin = self.read(twin)
-                    if old_twin:
-                        self.db.execute(
-                            "insert into change values(?,?,?,?)", (twin, r["revision"], at, packed(old_twin))
-                        )
-                    self.db.execute(
-                        """insert or replace into node select ?, 'K',kind,body,at,subjects,status,revision from node where id=?""",
-                        (twin, key),
-                    )
-                    self.db.execute("delete from subject where id=?", (twin,))
-                    self.db.executemany("insert into subject values(?,?)", [(u, twin) for u in r["subjects"]])
-                    self._link(twin, key, "same_l1", at, True)
-                    mirrors.append(twin)
+                if key in former:
+                    self.db.execute("""UPDATE change SET previous=json_set(previous,'$.links',json(?))
+                        WHERE id=? AND revision=?""", (packed(former[key]), key, edit["revision"]))
             for edge in ops["edges"]:
                 k = tuple(lookup.get(edge[s], edge[s]) for s in ("source", "target")) + (edge["relation"],)
+                if k[2] == "supersedes":
+                    if k[1] in lookup.values() or k[0][0] == "E" or self.read(k[0])["status"] != "ACTIVE":
+                        raise ValueError("Replacement needs an active successor and an unedited predecessor")
+                    rec["retired"].append(retire(self.db, k[1], at, self.touched))
                 evidence = [lookup.get(x, x) for x in edge.get("basis", [])]
                 if not evidence:
                     evidence = list(
@@ -131,7 +132,8 @@ class Graph(Network):
                     "update edge set strength=max(strength,?),direct=max(direct,?) where src=? and dst=? and rel=?",
                     (len(set(evidence)), int(any(i.startswith("E|message:") for i in evidence)), *k),
                 )
-            rec["mirrors"] = mirrors
+            if rec["edits"] or rec["edges"]:
+                advance(self.db)
             self.project_claims(rec, ops, lookup, at)
             rec["projection"] = repair(self.db, self.touched, far)
             self.db.execute("update batch set receipt=? where k=?", (packed(rec), batch))

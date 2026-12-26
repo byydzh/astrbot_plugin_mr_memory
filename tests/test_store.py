@@ -108,6 +108,14 @@ class StoreContractTests(unittest.TestCase):
         self.assertEqual(self.store.db.execute("SELECT plain_text FROM message_revisions WHERE message_id=?", (old["id"],)).fetchone()[0], "")
 
     def test_learning_sources_graph_and_durable_index_work(self):
+        # This test exercises the pre-four-region index and its seven durable owners.
+        from tests import seed_legacy_scope
+
+        self.store.close()
+        self.path = self.scratch / "archive.db"
+        seed_legacy_scope(self.path, self.scope)
+        self.store = Store(self.path, self.scope)
+        self.assertFalse(self.store.network_enabled)
         first = self.message(1, "青桥展览周六开幕")
         second = self.message(2, "集合在东门")
         items = [

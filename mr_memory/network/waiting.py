@@ -10,7 +10,8 @@ def watermark(store):
     db = store.db
     return (db.execute("SELECT coalesce(max(seq),0) FROM mr_vector_delta").fetchone()[0],
             db.execute("SELECT coalesce(max(id),0) FROM messages").fetchone()[0],
-            list(map(tuple, db.execute("SELECT a,b FROM identity ORDER BY a,b"))))
+            (db.execute("SELECT graph_rev FROM network_scope").fetchone()[0],
+             tuple(map(tuple, db.execute("SELECT a,b FROM identity ORDER BY a,b")))))
 
 
 def still_visible(store, mark):

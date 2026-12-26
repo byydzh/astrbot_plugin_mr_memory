@@ -4,9 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MR · 群聊认知记忆控制台</title>
-  <link rel="stylesheet" href="./style.css?v=20261124-v3" />
-  <script src="./trajectory.js?v=20261124-v3" defer></script>
-  <script src="./script.js?v=20261218-network" defer></script>
+  <link rel="stylesheet" href="./style.css?v=20261227-hierarchy" />
+  <script src="./run_graph.js?v=20261227-hierarchy" defer></script>
+  <script src="./trajectory.js?v=20261227-hierarchy" defer></script>
+  <script src="./script.js?v=20261227-hierarchy" defer></script>
 </head>
 <body>
 <div class="shell">
@@ -518,7 +519,10 @@
 <dialog id="detail" class="slide-drawer">
   <header class="drawer-head">
     <h2 id="detail-title">详情</h2>
-    <button id="close-detail" class="btn ghost small" type="button" aria-label="关闭抽屉">关闭 ×</button>
+    <div class="drawer-head-actions">
+      <button id="expand-detail" class="btn ghost small" type="button" aria-label="展开全屏">⤢ 全屏</button>
+      <button id="close-detail" class="btn ghost small" type="button" aria-label="关闭抽屉">关闭 ×</button>
+    </div>
   </header>
   <div id="detail-content" class="drawer-body"></div>
 </dialog>
