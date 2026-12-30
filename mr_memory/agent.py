@@ -659,7 +659,9 @@ class ModelSession:
         self.provider, self.store, self.embedder = provider, store, embedder
         self.timeout_seconds = max(0.01, float(timeout_seconds))
         self.max_turns = None if max_turns is None else max(1, int(max_turns))
-        self.max_output_tokens = max(64, int(max_output_tokens))
+        self.max_output_tokens = int(max_output_tokens)
+        if self.max_output_tokens < 1:
+            raise ValueError("模型输出 Token 上限须为正数")
         self.thinking_mode = thinking_mode
         self.member_prefix = ""
         self.handoff_people = []
@@ -756,10 +758,10 @@ class MemoryAgent(ModelSession):
             if key in result:
                 result[key] = str(result[key])
         if "limit" in result:
-            result["limit"] = max(1, min(80, result["limit"]))
+            result["limit"] = max(1, result["limit"])
         for key in ("before", "after") if name in {"context", "search_messages"} else ():
             if key in result:
-                result[key] = max(0, min(40, result[key]))
+                result[key] = max(0, result[key])
         return result
 
     async def _execute(self, name, arguments, cutoff):

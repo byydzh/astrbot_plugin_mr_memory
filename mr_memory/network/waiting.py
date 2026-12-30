@@ -14,17 +14,21 @@ def watermark(store):
              tuple(map(tuple, db.execute("SELECT a,b FROM identity ORDER BY a,b")))))
 
 
-def still_visible(store, mark):
-    # New arrivals and delayed indexing of intact originals are normal. Discard the
-    # draft on graph edits, retractions, account rebinding or a gap in the journal.
+def still_visible(store, mark, seen=None):
+    # Queue drafts depend on the evidence shown to the model. In particular,
+    # coalescing another reply's generated/sent records does not edit this one.
     seq, high, identities = mark
     end, _, now = watermark(store)
-    if now != identities or end < seq:
+    if now[1] != identities[1] or end < seq:
+        return False
+    if now[0] != identities[0] and (seen is None or end == seq):
         return False
     rows = store.db.execute("SELECT id FROM mr_vector_delta WHERE seq>?", (seq,)).fetchall()
     if len(rows) != end - seq:
         return False
     for key, in rows:
+        if seen is not None and key not in seen:
+            continue
         if not key.startswith("E|message:") or not key[10:].isdecimal():
             return False
         if int(key[10:]) <= high and not store.db.execute("""
@@ -56,12 +60,12 @@ class WaitingRecall:
     async def emit(self, phase, title, status="completed", **data):
         self.events.append((phase, title, status, data, time.time()))
 
-    async def align(self, signature, mark):
+    async def align(self, signature, mark, seen):
         from .recall import snapshot, visible_turn
 
         agent, current, recent = await self.resume
         if (signature != fingerprint(agent, current, recent)
-                or not await snapshot(agent.store, still_visible, mark)):
+                or not await snapshot(agent.store, still_visible, mark, seen)):
             return None
         self.adopted = True
         for phase, title, status, data, at in self.events:
@@ -69,7 +73,8 @@ class WaitingRecall:
         self.events.clear()
         count = current['main_context']['sections']['conversation']
         turns = [visible_turn(agent.request_context, i) for i in reversed(range(min(2, count)))]
-        requested = {i: visible_turn(agent.request_context, i) for i in sorted(self.context_offsets)}
+        requested = {str(i) if not off else f"{i}@{off}": visible_turn(agent.request_context, i, off)
+                     for i, off in sorted(self.context_offsets)}
         note = ("排队已结束。请用刚提交的前文核对本题指代，需要时继续查图。"
                 "前文可能是其他人的话题，无关就略去。只交付本题有用的背景。"
                 "按发言者区分本人原话、转述和机器人回答，不能用机器人回复证明群友说过某句话。"

@@ -45,7 +45,7 @@ class RequestContext:
     def read(self, section, offset=0, limit=8):
         if section not in self.sections:
             raise ValueError("Unknown section; choose " + ", ".join(self.sections))
-        offset, limit = max(0, int(offset)), max(1, min(100, int(limit)))
+        offset, limit = max(0, int(offset)), max(0, int(limit))
         rows = self.sections[section]
         return {"section": section, "offset": offset, "total": len(rows),
                 "items": text_view(rows[offset:offset + limit]), "more": offset + limit < len(rows),

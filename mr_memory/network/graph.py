@@ -3,24 +3,9 @@
 import json
 from .base import Network, packed
 from .support import advance, release, retire, support
-from .projection import month_ranks, repair, full
+from .projection import repair, rebuild
 
 L1 = {"episode", "event", "semantic"}
-KINDS = {
-    "M": L1 | {"bridge", "field"},
-    "K": {"content", "scope", "veto"},
-    "S": {
-        "observation",
-        "understanding",
-        "situated_knowledge",
-        "relationship",
-        "atmosphere",
-        "familiarity",
-        "longitudinal_familiarity",
-        "shared_social_state",
-        "shared_social_state_verified",
-    },
-}
 
 
 NEGATIVE = ("limits", "counterexample", "local_veto", "corrects", "disputes")
@@ -34,7 +19,7 @@ def prepare(db):
     db.execute("""UPDATE edge SET bin=CASE WHEN substr(src,1,1)=substr(dst,1,1)
         THEN 'inside' ELSE 'cross' END WHERE bin='source_only'
         AND NOT(rel IN ('witness','backed_by') AND dst LIKE 'E|%')""")
-    return full(db, write=True)[1]
+    return rebuild(db)
 
 
 class Graph(Network):
@@ -57,16 +42,15 @@ class Graph(Network):
         if slot != "negative" and rel in ("witness", "backed_by") and b.startswith("E|"):
             slot = "source_only"
         if slot != "negative" and rel == "bridge" and a[0] == b[0] == "M":
-            slot = "far"
-        weight, strength = (
-            (0.6, 0)
-            if rel == "adjacent"
-            else (1.0, 3) if rel in ("source", "REPLY_TO") else (0.85, 1)
-        )
+            months = self.db.execute("""SELECT count(DISTINCT strftime('%Y-%m',
+                coalesce(c.at,n.at),'unixepoch','+8 hours')) FROM node n
+                LEFT JOIN network_l1_clock c ON n.id=c.id WHERE n.id IN (?,?)""", (a, b)).fetchone()[0]
+            if months > 1:
+                slot = "far"
         self.db.execute(
             """insert into edge values(?,?,?,?,?,?,?,0,?) on conflict(src,dst,rel) do update set
             bin=excluded.bin,strength=max(edge.strength,excluded.strength),at=max(edge.at,excluded.at),direct=max(edge.direct,excluded.direct)""",
-            (a, b, rel, slot, weight, strength, at, int(direct and rel != "adjacent")),
+            (a, b, rel, slot, 1.0, int(rel != "adjacent"), at, int(direct and rel != "adjacent")),
         )
 
         support(self.db, a, b, rel, getattr(self, "_owner", None))
@@ -76,7 +60,6 @@ class Graph(Network):
         if existing:
             return super().apply(batch, at, material, old, ops)
         self.touched = set()
-        far = month_ranks(self.db)
         with self.db:
             for edge in ops["edges"]:
                 if edge.get("relation") == "same_l1" or all(edge[k].startswith("E|") for k in ("source", "target")):
@@ -86,7 +69,9 @@ class Graph(Network):
                 prev = self.read(op["id"])
                 region = prev["region"] if prev else op.get("region")
                 kind = op.get("kind", prev["kind"] if prev else None)
-                if kind not in KINDS.get(region, set()):
+                if (region not in ("M", "S", "K") or not isinstance(kind, str) or not kind.strip()
+                        or kind in ("message", "encounter", "interaction")
+                        or (kind in L1 and region != "M")):
                     raise ValueError(f"Unknown or immutable {region}/{kind}")
                 if prev and region == "M" and (kind in L1) != (prev["kind"] in L1):
                     raise ValueError("Keep the shared L1 address; create an abstraction supported by it")
@@ -135,6 +120,6 @@ class Graph(Network):
             if rec["edits"] or rec["edges"]:
                 advance(self.db)
             self.project_claims(rec, ops, lookup, at)
-            rec["projection"] = repair(self.db, self.touched, far)
+            rec["projection"] = repair(self.db, self.touched)
             self.db.execute("update batch set receipt=? where k=?", (packed(rec), batch))
         return rec

@@ -36,10 +36,6 @@ def _locked(method):
     return call
 
 
-def _limit(value):
-    return max(1, min(100, int(value)))
-
-
 class Reflection:
     def __init__(self, store):
         self.store = store
@@ -76,17 +72,17 @@ class Reflection:
             AND EXISTS(SELECT 1 FROM json_each(r.memory_refs_json) ref
                 WHERE json_extract(ref.value,'$.kind')=? AND CAST(json_extract(ref.value,'$.id') AS INTEGER)=?)
             ORDER BY priority DESC,COALESCE(last_reviewed_at,created_at),id LIMIT ?""",
-            (self.store.umo, str(kind), int(id), _limit(limit)))
+            (self.store.umo, str(kind), int(id), max(0, int(limit))))
         return [self._record(row, include_sources=include_sources) for row in rows]
 
-    def _events(self, request_id: str) -> tuple[list[dict], bool]:
+    def _events(self, request_id: str) -> list[dict]:
         rows = self.store._rows("""SELECT DISTINCT m.* FROM message_relations r
             JOIN messages m ON m.id=r.source_message_id AND m.umo=r.umo
             WHERE r.umo=? AND r.target_platform_message_id=? AND m.is_deleted=0
               AND (m.role='BOT' OR EXISTS(SELECT 1 FROM json_each(m.content_json) c
                   WHERE json_extract(c.value,'$.type')='bot_event'))
-            ORDER BY m.sent_at,m.id LIMIT 101""", (self.store.umo, request_id))
-        return [self.store._message(row) for row in rows[:100]], len(rows) > 100
+            ORDER BY m.sent_at,m.id""", (self.store.umo, request_id))
+        return [self.store._message(row) for row in rows]
 
     @staticmethod
     def _event_summary(message):
@@ -114,7 +110,6 @@ class Reflection:
                     detailed: bool = False, step: int | None = None) -> dict:
         """Read a specific request's recorded stages, without inferring causality.
 
-        Detailed mode opens at most four linked MR runs and 100 response events.
         Later adjacent messages are context, not automatically user feedback.
         """
         if step is not None:
@@ -143,19 +138,19 @@ class Reflection:
         if request_row and self.store._forgotten(request_row["platform_id"], request_row["sender_id"]):
             return {"status": "unavailable", "request_id": request_id, "detail": "原请求已按发言者要求遗忘"}
         rows = self.store._rows("""SELECT id FROM mr_runs WHERE umo=?
-            AND CAST(json_extract(payload_json,'$.request_id') AS TEXT)=? ORDER BY id DESC LIMIT 5""",
+            AND CAST(json_extract(payload_json,'$.request_id') AS TEXT)=? ORDER BY id DESC""",
             (self.store.umo, request_id))
-        run_ids = [row["id"] for row in rows[:4]]
+        run_ids = [row["id"] for row in rows]
         if selected and selected["id"] not in run_ids:
-            run_ids = [selected["id"], *run_ids[:3]]
+            run_ids = [selected["id"], *run_ids]
         runs = [self.store.run_detail(id) for id in run_ids]
         request = self.store._message(dict(request_row)) if request_row and not request_row["is_deleted"] else None
-        events, events_more = self._events(request_id)
+        events = self._events(request_id)
         reflection_rows = self.store._rows("""SELECT id,status,content,priority,created_at,updated_at,
             source_ids_json,memory_refs_json FROM mr_reflection_schedule WHERE umo=? AND request_id=?
-            ORDER BY updated_at DESC,id DESC LIMIT 13""", (self.store.umo, request_id))
+            ORDER BY updated_at DESC,id DESC""", (self.store.umo, request_id))
         previous_understandings = []
-        for row in reflection_rows[:12]:
+        for row in reflection_rows:
             entry = dict(row)
             entry["source_ids"] = json.loads(entry.pop("source_ids_json"))
             entry["memory_refs"] = json.loads(entry.pop("memory_refs_json"))
@@ -163,8 +158,7 @@ class Reflection:
         result = {"status": "recorded" if request or runs or events else "not_found", "request_id": request_id,
                   "request": request, "runs": [], "response_events": [],
                   "past_reflections": previous_understandings,
-                  "truncated": {"runs": len(rows) > 4, "response_events": events_more,
-                                "past_reflections": len(reflection_rows) > 12},
+                  "truncated": {"runs": False, "response_events": False, "past_reflections": False},
                   "interpretation": "记录呈现本轮实际输入、读取、注入、输出与后续交流；读取过某条记忆并不证明它造成了回答。"}
         result["reflection_context"] = "past_reflections是当时形成的理解；resolved表示当时认为已解决，后来仍可重新理解和修订。用memory(kind='reflection', id=...)展开来源。"
         for run in runs:

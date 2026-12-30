@@ -42,6 +42,16 @@ def test_ledger_result_is_stored_once_and_both_views_round_trip(tmp_path):
         store.close()
 
 
+def test_interaction_keeps_all_attempts_of_the_same_request(tmp_path):
+    store = Store(tmp_path / "group.db", "test:GroupMessage:42")
+    try:
+        ids = [store.record_run("foreground", i, {"request_id": "one"}) for i in range(6)]
+        view = store.reflections.interaction(request_id="one", detailed=True)
+        assert [run["id"] for run in view["runs"]] == ids[::-1]
+    finally:
+        store.close()
+
+
 def test_missing_step_and_reused_call_id_never_substitute_another_result(tmp_path):
     store = Store(tmp_path / "group.db", "test:GroupMessage:42")
     try:

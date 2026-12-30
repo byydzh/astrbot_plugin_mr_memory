@@ -1,10 +1,13 @@
 """Read the migrated graph from the normal pre-reply hook with a native exploration tool."""
 
 import asyncio
+from collections import deque
 from contextlib import AsyncExitStack, closing, nullcontext
 import heapq
 import hashlib
+from itertools import zip_longest
 import json
+import re
 import time
 import sqlite3
 from threading import Event
@@ -17,8 +20,10 @@ from ..provider_transport import assistant_history
 from ..tool_calls import response_calls
 from .base import packed
 from .history_time import recall_times
-from .raw_recall import current_pictures, literal_exchange, media_types, original_image
-from .recall_evidence import CALLS_PER_ROUND, DIRECTORY, ROUND_CHARS, RecallEvidence
+from .raw_recall import (
+    IMAGE_BYTES, TOO_LARGE, current_pictures, image_bytes, literal_exchange, media_types, original_image,
+)
+from .recall_evidence import PARALLEL_READS, DIRECTORY, ROUND_CHARS, RecallEvidence
 from .recall_view import message, prose, transcript
 from .storage import opened
 from .vector_cache import blocks
@@ -47,8 +52,10 @@ def tools(vision=False):
                         "queries": items,
                         "people": items,
                         **({"images": items} if vision else {}),
-                        "offset": {"type": "integer", "minimum": 0},
-                        "read_offset": {"type": "integer", "minimum": 0, "description": "按 next_read_offset 续读长原文。"},
+                        "limit": {"type": "integer", "minimum": 1,
+                                  "description": "每页各区语义、人物、每个原词和每个节点的邻边条数，可按需调整。"},
+                        "offset": {"type": "integer", "minimum": 0, "description": "查原词、语义、人物或沿边翻页，按对应的 next_offset 继续。"},
+                        "read_offset": {"type": "integer", "minimum": 0, "description": "按 next_read_offset 续读长原文或 main_context。"},
                     },
                 },
             )
@@ -98,14 +105,16 @@ def actors(store, current, recent):
                     found[a] = None
         if a := handles.get((row.get("reply_to_message") or {}).get("sender_id")):
             found[a] = None
-        text = prose(row.get("plain_text") or "", 2400)
+        # A display name inside a URL (especially a signed media path) is
+        # not a mention. Preserve the link itself for reading and search.
+        text = re.sub(r"https?://[!-~]+", " ", prose(row.get("plain_text") or ""), flags=re.I)
         for name, a in names:
             if name in text:
                 found[a] = None
     return list(found), handles
 
 
-def search(net, vectors, model, count, people=(), *, both=False, cache=None):
+def search(net, vectors, model, count, people=(), *, both=False, cache=None, relevance=None):
     db = net.db
     heaps = {r: [] for r in "EMSK"}
     directed = {r: [] for r in "EMSK"}
@@ -124,32 +133,29 @@ def search(net, vectors, model, count, people=(), *, both=False, cache=None):
         row[0] for a in account_set for row in db.execute("SELECT id FROM subject WHERE account=?", (a,))
     }
 
-    def offer(heap, cap, k, score):
-        item = (float(score), k)
-        if len(heap) < cap:
-            heapq.heappush(heap, item)
-        elif item > heap[0]:
-            heapq.heapreplace(heap, item)
-
+    # Score once and keep the scalar result for ordering outgoing links.
+    scores = relevance if relevance is not None else {}
     source = cache.read(db, model, dimensions) if cache else nullcontext(blocks(db, model, dimensions))
     with source as batches:
         for keys, mat in batches:
-            if account_set and not both:
+            if people and not both:
                 keep = [i for i, key in enumerate(keys) if key in scoped]
                 if not keep:
                     continue
                 mat = mat[keep]
                 keys = [keys[i] for i in keep]
-            scores = np.einsum("ij,kj->ik", mat, qs, optimize=False).max(axis=1)
-            for k, score in zip(keys, scores):
-                offer(heaps[k[0]], count, k, score)
-                if both and k in scoped:
-                    offer(directed[k[0]], 2, k, score)
+            values = np.einsum("ij,kj->ik", mat, qs, optimize=False).max(axis=1)
+            scores.update(zip(keys, values.tolist()))
 
-    def ranked(hs):
-        return {r: [k for _, k in sorted(h, reverse=True)] for r, h in hs.items()}
+    def ranked(keys):
+        groups = {r: [] for r in "EMSK"}
+        for k in keys:
+            groups[k[0]].append(k)
+        # Rebuilding a cache can change iteration order. Sort exact ties consistently across pages.
+        return {r: heapq.nlargest(count, group, key=lambda k: (scores[k], k))
+                for r, group in groups.items()}
 
-    return (ranked(heaps), ranked(directed)) if both else ranked(heaps)
+    return (ranked(scores), ranked(scoped.intersection(scores))) if both else ranked(scores)
 
 
 def directory(net, addresses, people):
@@ -166,11 +172,72 @@ def directory(net, addresses, people):
     return rows
 
 
+def entrance(net, lanes, scores, times, spoken, context_size, others=()):
+    """Interleave ranked starts and traversals. Only delivered nodes can open a new path."""
+    queue = deque((iter(row), []) for row in lanes if row)
+    entries, paths, seen = [], [], set()
+    room = ROUND_CHARS - context_size
+    starts = len(queue)
+    pending = deque(others)
+    supplemental = False
+    while queue:
+        starts -= 1
+        roots, frontier = queue.popleft()
+        offer_person = starts <= 0 and not supplemental
+        supplemental = False
+        while frontier and frontier[0][2] in seen:
+            heapq.heappop(frontier)
+        if frontier:
+            _, depth, key, path = heapq.heappop(frontier)
+        else:
+            key = next((k for k in roots if k not in seen), None)
+            if key is None:
+                continue
+            depth, path = 0, []
+        seen.add(key)
+        item = node(net, key, True, times=times)
+        if not item or item["status"] not in ("ACTIVE", "CONFLICTED"):
+            queue.append((roots, frontier))
+            continue
+        if key in spoken:
+            item.pop("preview", None)
+        cost = len(packed([item, path]))
+        if cost > room and starts < 0:
+            break
+        entries.append(item)
+        room -= cost
+        if path:
+            paths.append(path)
+        # Each lane advances once per pass. A hub with hundreds of neighbours
+        # cannot spend the entire packet or block a deeper, more relevant path.
+        for src, dst, rel, slot, direct in net.db.execute(
+            "SELECT src,dst,rel,bin,direct FROM edge WHERE (src=? OR dst=?) AND active=1", (key, key)
+        ):
+            dest = dst if src == key else src
+            if dest not in seen:
+                priority = (rel == "adjacent", -scores.get(dest, -1), -direct)
+                branch = [depth + 1, src, dst, rel, slot]
+                heapq.heappush(frontier, (priority, depth + 1, dest, branch))
+        queue.append((roots, frontier))
+        if offer_person:
+            while pending:
+                row = pending.popleft()
+                if row[0] not in seen:
+                    queue.appendleft((iter(row), []))
+                    supplemental = True
+                    break
+    return entries, paths
+
+
 def locate(store, model, vectors, current, recent, member_accounts=()):
     net = opened(store.db)
     times = recall_times(net.db)
     who, handles = actors(store, current, recent)
-    initial, directed = search(net, vectors, model, 2, who, both=True, cache=getattr(store, "vector_cache", None))
+    scores = {}
+    # Even an empty entry carries all these fields. Deeper ranks cannot fit this packet.
+    minimum = len(packed(dict(id="", kind="", region="", subjects=[], at=0, revision=1, status="")))
+    initial, directed = search(net, vectors, model, ROUND_CHARS // minimum, who, both=True,
+                               cache=getattr(store, "vector_cache", None), relevance=scores)
     targets = [(current.get("reply_to_message") or {}).get("sender_id")]
     targets.extend(p.get("account_id") or p.get("qq") or p.get("sender_id")
                    for p in current.get("content") or [] if isinstance(p, dict)
@@ -180,51 +247,18 @@ def locate(store, model, vectors, current, recent, member_accounts=()):
     if not targets and bot:
         targets = [bot]
     sender_id = current.get("sender_id")
-    seeds = dict.fromkeys(p["id"] for p in net.openings(
-        who,
-        per_actor=2,
-        limit=4,
-        recall_clock=True,
+    familiar = net.openings(
+        who, recall_clock=True, by_actor=True, relevance=scores,
         targets=targets if (sender_id is not None and str(sender_id) in handles) else (),
-    ))
-    for hits in initial.values():
-        seeds.update(dict.fromkeys(hits))
-    for hits in directed.values():
-        seeds.update(dict.fromkeys(hits[:1]))
-    latest = []
-    for region in "MSK":
-        row = store.db.execute(
-            """SELECT id,mr_recency(id,at) AS stamp FROM node WHERE region=? AND status='ACTIVE'
-               AND mr_recency(id,at)<=? ORDER BY stamp DESC,id LIMIT 1""",
-            (region, int(time.time())),
-        ).fetchone()
-        if row:
-            latest.append(row[0])
-            seeds[row[0]] = None
-
-    front = list(seeds)
-    paths = []
-    for depth in range(1, 4):
-        choices = {}
-        for address in front:
-            for link in net.walk(address, size=32):
-                if link["active"] and link["id"] not in seeds:
-                    choices.setdefault(link["id"], []).append(link)
-        def priority(link):
-            return (link["rel"] != "adjacent", link["direct"], link["bin"] != "inside")
-        best = {k: max(v, key=priority) for k, v in choices.items()}
-        regions, front = set(), []
-        for _ in range(min(4, len(best))):
-            key = max(best, key=lambda k: (best[k]["rel"] != "adjacent", k[0] not in regions,
-                                            len(choices[k]), priority(best[k]), best[k]["revision"]))
-            link = best.pop(key)
-            regions.add(key[0])
-            seeds[key] = None
-            paths.append([depth, link["src"], link["dst"], link["rel"], link["bin"]])
-            if link["bin"] != "negative":
-                front.append(key)
-        if not front:
-            break
+    )
+    personal = [[p["id"] for p in page] for page in familiar if page]
+    lanes = [*personal[:1], *initial.values(), *directed.values()]
+    if len(vectors) == 0 and not personal:
+        # Unscored browsing follows actual history. Never add unconditional "latest"
+        # entries to a ranked request.
+        lanes.append((r[0] for r in net.db.execute("""SELECT id,mr_recency(id,at) AS stamp FROM node
+            WHERE region!='E' AND status IN ('ACTIVE','CONFLICTED') AND stamp<=?
+            ORDER BY stamp DESC,id""", (int(time.time()),))))
 
     # Only bind the stable roster by platform account. Equal nicknames are not identities.
     roster = [[uid, handles[uid], sorted(set(net.bindings(handles[uid])) - {handles[uid]})]
@@ -242,10 +276,9 @@ def locate(store, model, vectors, current, recent, member_accounts=()):
     spoken = {row["id"] for row in [*recent_rows, cur] if row["id"] and row["text"]}
     versions = [(key, r[0]) for key in spoken
                 if (r := store.db.execute("SELECT revision FROM node WHERE id=?", (key,)).fetchone())]
-    entries = [v for k in dict.fromkeys([*latest, *seeds]) if (v := node(net, k, True, times=times))]
-    for entry in entries:
-        if entry["id"] in spoken:
-            entry.pop("preview", None)
+    timeline = transcript(recent_rows)
+    entries, paths = entrance(net, lanes, scores, times, spoken, len(packed(timeline)), personal[1:])
+    seeds = [entry["id"] for entry in entries]
     return {
         "_roster": roster,
         "_recent_versions": versions,
@@ -256,7 +289,7 @@ def locate(store, model, vectors, current, recent, member_accounts=()):
         "人物候选": who,
         "前台已有": (current.get("main_context") or {}).get("sections", {}),
         "请求信息": current.get("request_context") or {},
-        "近期": transcript(recent_rows),
+        "近期": timeline,
         "当前": cur,
     }
 
@@ -266,30 +299,47 @@ def lookup(store, args, vectors, model, cutoff=None):
     times = recall_times(net.db)
     out = {}
     visible = set()
-    for k in args.get("read", [])[:16]:
+    for k in args.get("read", []):
         out[k] = node(net, k, times=times) or {"unavailable": True}
         if "id" in out[k]:
             visible.add(k)
-    for k in args.get("walk", [])[:8]:
-        out["walk:" + k] = net.walk(k, int(args.get("offset", 0)), 12)
+    start = args.get("offset", 0)
+    limit = min(args["limit"], ROUND_CHARS) if "limit" in args else None
+    width = limit or 12
+    for k in args.get("walk", []):
+        page = net.walk(k, start, width + 1)
+        out["walk:" + k] = page[:width]
+        if len(page) > width:
+            out.setdefault("next_offset", {})["walk:" + k] = start + width
         visible.update(row["id"] for row in out["walk:" + k])
-    people = args.get("people", [])[:8]
+    people = args.get("people", [])
     if args.get("queries"):
-        out["raw"] = literal_exchange(net, store.umo, args["queries"][:4], people,
-                                      cutoff or (int(time.time()) + 1, 0))
+        out["raw"] = literal_exchange(net, store.umo, args["queries"], people,
+                                      cutoff or (int(time.time()) + 1, 0), start, limit or 3)
     if people:
-        out["people"] = net.openings(people, recall_clock=True)
+        page = net.openings(people, per_actor=None, limit=None, recall_clock=True)
+        end = start + (limit or 4 * len(set(people)))
+        out["people"] = page[start:end]
+        if len(page) > end:
+            out.setdefault("next_offset", {})["people"] = end
         visible.update(row["id"] for row in out["people"])
     if vectors:
-        hits = search(net, vectors, model, 4, people, cache=getattr(store, "vector_cache", None))
-        out["semantic"] = [v for items in hits.values() for k in items if (v := node(net, k, True, times=times))]
+        end = start + (limit or 4)
+        hits = search(net, vectors, model, end + 1, people, cache=getattr(store, "vector_cache", None))
+        if any(len(items) > end for items in hits.values()):
+            out.setdefault("next_offset", {})["semantic"] = end
+        # A cursor advances by completed ranks across regions. Interleave them
+        # so a partial page never consumes one region before the others.
+        pages = (items[start:end] for items in hits.values())
+        out["semantic"] = [v for rank in zip_longest(*pages) for k in rank if k
+                           if (v := node(net, k, True, times=times))]
         visible.update(row["id"] for row in out["semantic"])
     if visible or people:
         out[DIRECTORY] = directory(net, visible, people)
     return out
 
 
-def visible_turn(context, back):
+def visible_turn(context, back, offset=0):
     if context is None:
         return {"status": "unavailable"}
     total = len(context.sections["conversation"])
@@ -300,10 +350,13 @@ def visible_turn(context, back):
         return {"status": "no_text"}
     content = item.get("content", item.get("parts", []))
     if isinstance(content, list):
-        content = " ".join(prose(p["text"], 900) for p in content if isinstance(p, dict)
+        content = " ".join(prose(p["text"]) for p in content if isinstance(p, dict)
                            and isinstance(p.get("text"), str) and not p.get("thought")
                            and p.get("type") in (None, "text", "input_text", "output_text"))
-    return {"role": item.get("role"), "text": prose(content, 900) if isinstance(content, str) else ""}
+    text = prose(content) if isinstance(content, str) else ""
+    end = offset + 900
+    return {"role": item.get("role"), "text": text[offset:end],
+            **({"next_read_offset": end} if end < len(text) else {})}
 
 
 async def reconstruct(agent, current, recent, *, waiting=None):
@@ -341,8 +394,11 @@ async def reconstruct(agent, current, recent, *, waiting=None):
         if vision:
             from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
             temp = get_astrbot_temp_path()
-            photos = await asyncio.to_thread(current_pictures, current.get("content") or [], temp)
-            if photos:
+            omitted = []
+            photos = await asyncio.to_thread(current_pictures, current.get("content") or [], temp, omitted)
+            if omitted:
+                packet["超出图片空间未附图"] = omitted
+            if photos or omitted:
                 parts = [{"type": "text", "text": packed(packet)}]
                 for label, image in zip(photos[::2], photos[1::2], strict=True):
                     url = image["image_url"]["url"]
@@ -361,45 +417,46 @@ async def reconstruct(agent, current, recent, *, waiting=None):
         finish_next = False
         last_latency = 0.0
 
+        readers = asyncio.Semaphore(PARALLEL_READS)
+
+        async def queued(call):
+            async with readers:
+                return await fetch(call, query_vectors)
+
         async def fetch(call, vectors):
             args = call.arguments
             if (call.name != "explore_memory" or call.error or not isinstance(args, dict)
                     or any(not isinstance(args.get(k, []), list)
                            or not all(isinstance(x, str) for x in args.get(k, []))
                            for k in ("read", "walk", "people", "queries", "images"))
-                    or any(type(args.get(k, 0)) is not int or args.get(k, 0) < 0
+                    or type(args.get("limit", 1)) is not int or args.get("limit", 1) < 1
+                    or any(type(args.get(k, 0)) is not int or not 0 <= args.get(k, 0) < 2**63
                            for k in ("offset", "read_offset", "main_context"))):
                 return {"error": "工具或参数无效"}, {}
             request = {k: list(dict.fromkeys(v)) if isinstance(v, list) else v for k, v in args.items()}
-            terms = request.get("queries", [])[:4]
+            terms = [q for q in request.get("queries", []) if q.strip()]
             embeddings = []
             for term in terms:
                 if term not in vectors:
-                    vectors[term] = group.create_task(agent.embedder.query(prose(term, 400)))
+                    vectors[term] = group.create_task(agent.embedder.query(prose(term)))
                 embeddings.append(await vectors[term])
             raw = (await snapshot(agent.store, lookup, request, embeddings, model, cutoff)
                    if any(request.get(k) for k in ("queries", "walk", "read", "people")) else {})
             if "main_context" in request:
                 if waiting and not waiting.adopted:
-                    waiting.context_offsets.add(request["main_context"])
+                    waiting.context_offsets.add((request["main_context"], request.get("read_offset", 0)))
                     raw["main_context"] = {"status": "pending", "offset": request["main_context"]}
                 else:
-                    raw["main_context"] = visible_turn(getattr(agent, "request_context", None), request["main_context"])
-            photos = {}
-            if vision:
-                for key in request.get("images", [])[:2]:
-                    if key not in evidence.images:
-                        photos[key] = await snapshot(agent.store, original_image, key, cutoff, temp)
-                    else:
-                        photos[key] = None
-            return raw, photos
+                    raw["main_context"] = visible_turn(getattr(agent, "request_context", None),
+                                                       request["main_context"], request.get("read_offset", 0))
+            return raw, request.get("images", []) if vision else []
 
         for i in range(1, agent.max_turns + 1):
             if waiting and i == 2:
                 # No read transaction or worker is held across the session wait.
                 suspended = time.monotonic()
                 deadline.reschedule(None)
-                aligned = await waiting.align(request_key, mark)
+                aligned = await waiting.align(request_key, mark, evidence.addresses())
                 if aligned is None:
                     return None
                 agent, update = aligned
@@ -410,8 +467,7 @@ async def reconstruct(agent, current, recent, *, waiting=None):
             now = time.monotonic()
             elapsed = now - start
             remaining = agent.timeout_seconds - elapsed
-            reserve = min(agent.timeout_seconds * 0.4, max(6.0, last_latency * 1.35))
-            last = finish_next or i == agent.max_turns or remaining <= reserve
+            last = finish_next or i == agent.max_turns or remaining <= last_latency
             state = {"remaining_turns_including_this": 1 if last else agent.max_turns - i + 1,
                      "elapsed_s": int(elapsed), "remaining_s": max(0, int(remaining))}
             note = (" 这是本轮最后一次调用，禁止再调用任何工具。请直接用自然语言交付最终背景，"
@@ -466,24 +522,26 @@ async def reconstruct(agent, current, recent, *, waiting=None):
             jobs = {}
             tool_deadline_hit = False
             async with asyncio.TaskGroup() as group:
-                for call in calls[:CALLS_PER_ROUND]:
+                for call in calls:
                     signature = packed([call.name, call.error, call.arguments])
                     if signature not in jobs and served.get(signature) != generation:
-                        jobs[signature] = group.create_task(fetch(call, query_vectors))
+                        jobs[signature] = group.create_task(queued(call))
                 if jobs:
-                    reserve = min(agent.timeout_seconds * 0.4, max(6.0, last_latency * 1.35))
-                    available = max(0.0, start + agent.timeout_seconds - time.monotonic() - reserve)
+                    left = start + agent.timeout_seconds - time.monotonic()
+                    # Protect one final response, using its observed latency or its share of the time left.
+                    reserve = max(last_latency, left / (agent.max_turns - i + 1))
+                    available = max(0.0, left - reserve)
                     _, pending = await asyncio.wait(jobs.values(), timeout=available)
                     tool_deadline_hit = bool(pending)
                     for job in pending:
                         job.cancel()
+            room = ROUND_CHARS
+            media_room = IMAGE_BYTES * PARALLEL_READS
             for slot, call in enumerate(calls):
                 args = call.arguments
                 signature = packed([call.name, call.error, args])
                 job = jobs.get(signature)
-                if slot >= CALLS_PER_ROUND:
-                    out = {"executed": False, "reason": "本轮已处理前两次查图，可合并必要地址续查。"}
-                elif job and job.cancelled():
+                if job and job.cancelled():
                     out = {"status": "incomplete", "reason": "查阅时间已用完，请用已读材料交付。"}
                 else:
                     if job:
@@ -496,9 +554,13 @@ async def reconstruct(agent, current, recent, *, waiting=None):
                         repeated += 1
                     else:
                         image_status = {}
-                        for key, pic in photos.items():
+                        for key in photos:
                             if key in evidence.images:
                                 image_status[key] = "此前已附原图"
+                                continue
+                            pic = await snapshot(agent.store, original_image, key, cutoff, temp, media_room)
+                            if pic is TOO_LARGE:
+                                image_status[key] = "超过本轮剩余图片空间，未附图"
                             elif not pic:
                                 image_status[key] = "原图不可用"
                             else:
@@ -506,22 +568,26 @@ async def reconstruct(agent, current, recent, *, waiting=None):
                                 if pic in attached:
                                     image_status[key] = "同已附原图：" + attached[pic]
                                 else:
+                                    media_room -= image_bytes(pic)
                                     attached[pic] = key
                                     image_status[key] = "已附原图"
                                     pictures.extend([{"type": "text", "text": "群聊历史原图 " + key},
                                                      {"type": "image_url", "image_url": {"url": pic}}])
                         data = {"images": image_status, **raw} if photos else raw
                         out = evidence.project(data, (args or {}).get("read_offset", 0) if isinstance(args, dict) else 0,
-                                               ROUND_CHARS // min(len(calls), CALLS_PER_ROUND))
-                        if not out.get("deferred") and "error" not in raw:
+                                               room // (len(calls) - slot),
+                                               page_offset=args.get("offset", 0) if isinstance(args, dict) else 0)
+                        if (not out.get("deferred") and "error" not in raw
+                                and all(key in evidence.images for key in photos)):
                             served[signature] = generation
                             fingerprints[signature] = fingerprint
+                room -= len(packed(out))
                 result.tool_calls.append({"name": call.name, "arguments": args})
                 await agent._emit("tool", "查阅本群记忆网络", name=call.name, arguments=args, result=out)
                 conv.append({"role": "tool", "name": call.name, "tool_call_id": call.id, "content": packed(out)})
             if pictures:
                 conv.append({"role": "user", "content": pictures})
-            finish_next = tool_deadline_hit or repeated == min(len(calls), CALLS_PER_ROUND)
+            finish_next = tool_deadline_hit or repeated == len(calls)
         raise ValueError("回答前回忆已达到轮数上限，未收到背景正文")
 
 
@@ -541,7 +607,7 @@ async def snapshot(store, fn, *args):
             db.close()
 
     # Serialize cold vector scans with the store. Indexed point reads have a
-    # separate connection and are bounded by the per-round admission limit.
+    # separate connection and share the same reader concurrency limit.
     heavy = fn is locate or (fn is lookup and bool(args[1]))
     async with store._read_gate if heavy else nullcontext():
         task = asyncio.create_task(asyncio.to_thread(read))

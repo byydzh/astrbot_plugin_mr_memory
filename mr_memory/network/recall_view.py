@@ -5,21 +5,19 @@ import re
 from ..agent import _message_tables
 from ..content import text_view
 from ..prompt_view import learning_material_view
-from .base import packed
+from .base import excerpt, packed
 
 
 _SVG = re.compile(r"<svg\b(?:[^>]*?/>|[\s\S]*?(?:</svg\s*>|$))", re.I)
-_BYTES = re.compile(r"(?<![\w+/=-])[A-Za-z0-9+/_-]{160,}={0,2}(?![\w+/=-])", re.ASCII)
 
 
 def prose(value, limit=None):
     text = text_view(value)
     if not isinstance(text, str):
         text = packed(text)
-    text = _BYTES.sub("[编码数据]", _SVG.sub("[SVG 图像]", text))
-    if limit and len(text) > limit:
-        return text[:limit] + "…"
-    return text
+    # text_view recognises actual media fields and data URIs. Length alone
+    # cannot distinguish a long link or identifier from encoded media.
+    return excerpt(_SVG.sub("[SVG 图像]", text), limit)
 
 
 def media_types(parts):
@@ -41,7 +39,7 @@ def message(row, handles, limit):
     body = row.get("plain_text") or ""
     if not body:
         material = learning_material_view([{"id": mid, "content": parts}])[0]["content"]
-        body = " ".join(prose(p.get("text") or p.get("result_preview") or p.get("result"), 320)
+        body = " ".join(prose(p.get("text") or p.get("result_preview") or p.get("result"))
                         for p in material if isinstance(p, dict) and p.get("type") in ("text", "tool_result")
                         and (p.get("text") or p.get("result_preview") or p.get("result")))
     name = row.get("sender_name") or ""

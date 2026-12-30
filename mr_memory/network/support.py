@@ -80,9 +80,36 @@ def support(db, src, dst, rel, owner=None):
 
 def migrate(db):
     """Run once inside the first maintenance transaction, never on a foreground open."""
-    if db.execute("SELECT 1 FROM batch WHERE k='support-v1'").fetchone():
+    if db.execute("SELECT 1 FROM batch WHERE k='routing-v2'").fetchone():
         return
     from .graph import prepare
+    from .projection import rebuild
+
+    adopted = not db.execute("SELECT 1 FROM batch WHERE k='support-v1'").fetchone()
+    if adopted:
+        adopt_support(db)
+    # Restore missing co-witness links from existing evidence only. Do not
+    # reinterpret historical text or recompute the semantic neighbourhood.
+    added = db.execute("""INSERT INTO edge(src,dst,rel,bin,w,strength,at,active,direct)
+        SELECT a.src,b.src,'local','inside',1,count(*),ca.at,0,1
+        FROM edge a JOIN edge b ON b.dst=a.dst AND b.rel='source'
+        JOIN network_l1_clock ca ON ca.id=a.src JOIN network_l1_clock cb ON cb.id=b.src
+        JOIN node x ON x.id=a.src JOIN node y ON y.id=b.src
+        WHERE a.rel='source' AND (ca.at,a.src)>(cb.at,b.src)
+          AND x.status IN ('ACTIVE','CONFLICTED') AND y.status IN ('ACTIVE','CONFLICTED')
+          AND NOT EXISTS(SELECT 1 FROM edge p WHERE p.rel='local'
+              AND ((p.src=a.src AND p.dst=b.src) OR (p.src=b.src AND p.dst=a.src)))
+        GROUP BY a.src,b.src RETURNING src,dst""").fetchall()
+    db.executemany("""INSERT INTO edge_support SELECT id,revision,id,?,'local' FROM node WHERE id=?""",
+                   [(b, a) for a, b in added])
+    changed = prepare(db) if adopted else rebuild(db)
+    if adopted or changed or added:
+        advance(db)
+    db.execute("INSERT INTO batch VALUES('routing-v2',unixepoch(),?)",
+               (packed({"changed": changed, "co_witness": len(added)}),))
+
+
+def adopt_support(db):
     from .live import merge_deliveries
 
     twins = {
@@ -116,8 +143,6 @@ def migrate(db):
     db.execute("""DELETE FROM edge_basis WHERE src IN (SELECT id FROM node WHERE status='INVALIDATED')
                OR dst IN (SELECT id FROM node WHERE status='INVALIDATED')""")
     archive_imported(db)
-    prepare(db)
-    advance(db)
     db.execute("INSERT INTO batch VALUES('support-v1',unixepoch(),?)", (packed({"folded": len(twins)}),))
 
 

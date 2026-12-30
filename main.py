@@ -146,7 +146,7 @@ class MrMemoryPlugin(Star):
         self.state_locks: dict[str, asyncio.Lock] = {}
         self.learning_locks: dict[str, asyncio.Lock] = {}
         self.tasks: set[asyncio.Task] = set()
-        self.requests: set[asyncio.Task] = set()
+        self.requests: dict[asyncio.Task, str] = {}
         self.waiting = {}
         self.previews = {}
         self.preview_gate = asyncio.Lock()
@@ -262,8 +262,10 @@ class MrMemoryPlugin(Star):
     async def bind_scope(self, current, legacy):
         legacy.require_network()
         async with self.identity_lock, self.open_lock:
-            if self.requests or self.previews or any(lock.locked() for key, lock in self.learning_locks.items()
-                                    if key in {current.umo, legacy.umo}):
+            affected = {current.umo, legacy.umo}
+            active = set(self.requests.values()) | {e.unified_msg_origin for e in self.previews}
+            if any(self.identities.canonical(umo) in affected for umo in active) or any(
+                    lock.locked() for key, lock in self.learning_locks.items() if key in affected):
                 raise ValueError("这两个群有记忆任务正在运行，请在任务结束后再执行接续")
             if not legacy.umo.rsplit(":", 1)[-1].isdigit():
                 raise ValueError("请选择旧 QQ 群号对应的记忆库")
@@ -540,11 +542,11 @@ class MrMemoryPlugin(Star):
         if self.stopping:
             return
         task = asyncio.create_task(self.reconstruct_request(event, req))
-        self.requests.add(task)
+        self.requests[task] = event.unified_msg_origin
         try:
             await task
         finally:
-            self.requests.discard(task)
+            self.requests.pop(task, None)
             done = self.waiting.get(event.unified_msg_origin, {}).get(event)
             if done:
                 done.set()
@@ -784,7 +786,11 @@ class MrMemoryPlugin(Star):
             from .mr_memory.network.writer import consolidate as consolidate_network
             from .mr_memory.manual_messages import pending_force
             force = force or await asyncio.to_thread(pending_force, store)
-            status = await consolidate_network(self, store, force)
+            try:
+                status = await consolidate_network(self, store, force)
+            except Exception as exc:
+                self.learning_status.setdefault(store.umo, {})[kind] = {"status": "error", "reason": type(exc).__name__}
+                raise
             self.learning_status.setdefault(store.umo, {})[kind] = status
             return status
 

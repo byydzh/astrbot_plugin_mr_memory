@@ -51,7 +51,7 @@ def integer_param(name, value, minimum, maximum=None):
 
 
 def _selector(kind, query, region, *, active):
-    clauses = ["n.region<>'E'", "n.body IS NOT NULL", "n.status='ACTIVE'" if active else "n.status<>'INVALIDATED'"]
+    clauses = ["n.region<>'E'", "n.body IS NOT NULL", "n.status IN ('ACTIVE','CONFLICTED')" if active else "n.status<>'INVALIDATED'"]
     args = {}
     if region_filter(region) != "all":
         clauses.append("n.region=:region")
@@ -79,15 +79,15 @@ def _backbone(db, where, args, limit):
         SELECT {_EDGE_COLUMNS} FROM edge e
         JOIN node a ON a.id=e.src JOIN node b ON b.id=e.dst
         {clocks}
-        WHERE e.bin='far' AND a.region<>'E' AND b.region<>'E' AND a.status='ACTIVE' AND b.status='ACTIVE'
+        WHERE e.bin='far' AND a.region<>'E' AND b.region<>'E' AND a.status IN ('ACTIVE','CONFLICTED') AND b.status IN ('ACTIVE','CONFLICTED')
           AND (e.src IN seed OR e.dst IN seed)
           AND strftime('%Y-%m',{left_time},'unixepoch','+8 hours')
              <>strftime('%Y-%m',{right_time},'unixepoch','+8 hours')
         ORDER BY e.active DESC,e.strength DESC,e.at DESC,e.src,e.dst,e.rel LIMIT :lim
     """, {**args, "lim": limit}).fetchall()
     # Reserve representation for both old bridges and globally well-connected upper nodes.
-    split = (limit + 1) // 2
-    selected = {tuple(row[:3]): row for row in bridges[:split]}
+    selected = {}
+    bridges = iter(bridges)
     hubs = db.execute(f"""
         SELECT n.id,
           (SELECT count(*) FROM edge WHERE src=n.id AND active=1 AND dst NOT LIKE 'E|%') +
@@ -106,6 +106,13 @@ def _backbone(db, where, args, limit):
     while neighbourhoods and len(selected) < limit:
         remaining = []
         for neighbours in neighbourhoods:
+            for row in bridges:
+                key = tuple(row[:3])
+                if key not in selected:
+                    selected[key] = row
+                    break
+            if len(selected) == limit:
+                break
             for row in neighbours:
                 key = tuple(row[:3])
                 if key not in selected:
@@ -115,7 +122,7 @@ def _backbone(db, where, args, limit):
             if len(selected) == limit:
                 break
         neighbourhoods = remaining
-    for row in bridges[split:]:
+    for row in bridges:
         if len(selected) == limit:
             break
         selected[tuple(row[:3])] = row
@@ -140,10 +147,10 @@ def graph(store, query="", address=None, *, region="all", kind="all", view="rece
         hits = _backbone(db, where, args, limit)
     else:
         hits = db.execute(f"""{_CLOCKS}, seed AS (SELECT n.id FROM node n {_JOIN_CLOCK} WHERE {where}
-                ORDER BY {_DISPLAY_TIME} DESC LIMIT :seeds)
+                ORDER BY {_DISPLAY_TIME} DESC LIMIT :lim)
             SELECT {_EDGE_COLUMNS} FROM edge e WHERE e.src IN seed OR e.dst IN seed
             ORDER BY e.active DESC,e.at DESC LIMIT :lim""",
-            {**args, "seeds": max(1, limit * 2 // 5), "lim": limit})
+            {**args, "lim": limit})
     edges = [v for row in hits if (v := link(db, *row))]
     nodes = {
         x["id"]: dict(key=x["id"], label=x["title"], **x)

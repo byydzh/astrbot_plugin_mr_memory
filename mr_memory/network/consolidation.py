@@ -30,7 +30,7 @@ def decode(plan, names):
 
 
 EXTRACT = """今天在群里实际发生了什么？把按时间到达的原话整理成忠于当时场景的一级经历或语义。不同的事情分别留下，写清是谁说的、在说谁、过程与结果；不要把群友复读、机器人发言或转述当成本人的自述。重复和没有内容的消息可以略过。你此次只整理这批材料，后续将拿这些经历去查旧图。
-返回紧凑 JSON 对象 {"items":[["episode",["u0001"],"经历正文",[1,2]]]}。每项的类型为 episode/event/semantic，第4列为原话序号（整数），主体数组是涉及的实际账户。加第5列字符串数组：有长期意义、更新旧理解、互动方式或状态变化时给一到两个查旧语境（当事人和主题的自然语言线索），普通闲聊给[]。表中附有前台交付和实际送达后的发言；判断是否涉及纠正、否认、追问或再次确认，把相关反馈与当时的回答一起留作依据，不能把回答当成事实。只有这些反馈对理解旧记忆有意义时才把对应的调用编号填进第6列，否则给[]。普通问答、同场接话本身不构成反馈。原话按本地日期分组，成员表为本批账号、角色和曾用名；原话列是序号、时分秒、账号、正文，以及可选的提及和回复目标；白天调用表中每行是当时的记忆交付、实答序号、随后发言序号。跨批引文用于理解，勿把调用号或跨批消息号写进第4列。用简练的语句保留辨识细节，原话已有的长清单和引文无需誊抄。只输出 JSON。"""
+返回紧凑 JSON 对象 {"items":[["episode",["u0001"],"经历正文",[1,2]]]}。每项的类型为 episode/event/semantic，第4列为原话序号（整数），主体数组是涉及的实际账户。加第5列字符串数组：有长期意义、更新旧理解、互动方式或状态变化时给有区分度的查旧语境（当事人和主题的自然语言线索），普通闲聊给[]。表中附有前台交付和实际送达后的发言；判断是否涉及纠正、否认、追问或再次确认，把相关反馈与当时的回答一起留作依据，不能把回答当成事实。只有这些反馈对理解旧记忆有意义时才把对应的调用编号填进第6列，否则给[]。普通问答、同场接话本身不构成反馈。原话按本地日期分组，成员表为本批账号、角色和曾用名；原话列是序号、时分秒、账号、正文，以及可选的提及和回复目标；白天调用表中每行是当时的记忆交付、实答序号、随后发言序号。跨批引文用于理解，勿把调用号或跨批消息号写进第4列。用简练的语句保留辨识细节，原话已有的长清单和引文无需誊抄。只输出 JSON。"""
 
 ASSIMILATE = """你接手的是一张跨许多天持续形成的记忆网。当夜具体发生的事已经写成一级经历，逐条都有原话可回看。现在用这些经历重新看旧的认识：原来怎样理解这个人、几个人之间怎样相处、某个跨期主题或边界为何成立；今天补上了哪一层，哪个原先的看法需要改写？能延续的认识在原地址给出完整的新版本；过去分离的经历若共同解释一种稳定现象，可以长出新的理解或桥，并把它真正依赖的上下层地址接起来。偶然同场且没有语义联系就保留分离。单次现象已由经历完整保存，只有留下可延续的新认识才需要另建 S。相同主体同一维度已经散成几条时，比较依据，合回仍然适用的地址，退役重复的解释；不能合并互不相关的维度。避免重新讲一遍已经写好的 L1。
 M 的 bridge/field 表示经历间连接或共同主题；S 的 observation/understanding/relationship/situated_knowledge/atmosphere/familiarity/longitudinal_familiarity/shared_social_state 等表示个人、关系及相处认识；K 的 content/scope/veto 是适用情境与纠偏边界。模型决定是否有改变，没有配额。主体是属性；共同出现不代表每个人都有该属性。一级经历只有 M 地址。K 存独立知识、作用范围和限制。
@@ -61,8 +61,8 @@ def extract_ops(answer, rows):
     for i, item in enumerate(answer["items"], 1):
         kind, people, text, refs, *extra = item
         cues, runs = (extra + [[], []])[:2]
-        if not isinstance(cues, list) or len(cues) > 2 or not all(isinstance(c, str) for c in cues):
-            raise ValueError("查旧语境为0-2个字符串")
+        if not isinstance(cues, list) or not all(isinstance(c, str) for c in cues):
+            raise ValueError("查旧语境须为字符串数组")
         # JSON object keys in the daytime call table are strings. Accept the
         # identical decimal spelling, then verify membership in this packet.
         if isinstance(runs, list):
@@ -76,8 +76,8 @@ def extract_ops(answer, rows):
                 "id": "+" + str(i),
                 "region": "M",
                 "kind": kind,
-                "cues": cues if extra else [text],
-                "runs": runs,
+                "cues": list(dict.fromkeys(c.strip() for c in cues if c.strip())) if extra else [text],
+                "runs": list(dict.fromkeys(runs)),
                 "subjects": people,
                 "text": text,
                 "basis": list(dict.fromkeys(rows[j - 1]["id"] for j in refs)),
@@ -116,5 +116,5 @@ SYSTEM = (
     + """
 把核心结论及其适用或否定条件写在首句。表中的候选只是查到的材料；结合原话、被谈论者、说话人和紧随回答的反馈独立判断。前台曾经引用过不保证正确。
 原话当时就被误读时，修订最早出错的一级经历本身，并检查直接依赖它的上层理解，随之修订或撤回。旧版本自动保留，basis 要列清新版本现在依赖的证据。错答本身留存，纠正认识可用 corrects 指向该条原话。旧事本身成立而后来变了，新态指向被它接替的同范围互斥旧态用 supersedes（自动转为历史，不要再编辑该旧址），可并存的演化用 evolves。相处方式及其变化融入涉及的个人或双方 S（含机器人），延续同一维度的旧认识，避免拆成同义碎片或全群规则。当前材料写入 S 时，检查当事人已有的相近认识。能用补充依据或细化适用范围解释的变化，在原址延续；同一状态已经有多个等价旧副本时，选一个保存完整内容，让它 supersedes 其余旧副本。不能凭共同主体判定同义。人物状态可在同址保留前后依据。
-旧址只填给出的短地址，revision 按当前整数原样填。关系 source 是支撑该关系的认识。证据不够时可返回 {"inspect":["短地址或查旧语境"]} 一次，随后一定提交 changes 和 edges（可为空），未决事项列在 unresolved 中。"""
+旧址只填给出的短地址，revision 按当前整数原样填。关系 source 是支撑该关系的认识。证据不够时可返回 {"inspect":["短地址或查旧语境"]} ，可查 E 加原话号、旧址全文及其依据，也可重复同一语境查看后续结果。把要看的地址一起列出，读到足够材料后提交 changes 和 edges（可为空），未决事项列在 unresolved 中。"""
 )

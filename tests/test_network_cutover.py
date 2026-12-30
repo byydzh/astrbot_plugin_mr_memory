@@ -47,7 +47,7 @@ def test_repeated_explore_closes_and_replies_to_every_parallel_call(monkeypatch,
             assert list(bodies) == ["1-0", "1-1", "1-2", "2-0"]
             assert prompt.startswith("<mr_member_directory>\n名册")
             assert "remaining_s" in conv[-1]["content"]
-            assert bodies["1-2"]["executed"] is False and bodies["2-0"]["already_served"]
+            assert bodies["1-2"] == {} and bodies["2-0"]["already_served"]
         return response(n)
     db_path = tmp_path / "read.db"
     sqlite3.connect(db_path).close()
@@ -56,7 +56,7 @@ def test_repeated_explore_closes_and_replies_to_every_parallel_call(monkeypatch,
                             max_turns=6, timeout_seconds=4, _model_turn=turn, _emit=AsyncMock())
     agent.member_prefix = "名册"
     assert asyncio.run(recall.reconstruct(agent, {"plain_text": "测试"}, [])).status == "completed"
-    assert len(scans) == 2
+    assert len(scans) == 3 and {"walk": ["M|2"]} in scans
 
 
 def test_recall_tool_budget_preserves_full_reads_links_and_long_text_continuation():
@@ -65,15 +65,27 @@ def test_recall_tool_budget_preserves_full_reads_links_and_long_text_continuatio
     known = {"id": "S|1", "preview": "摘要"}
     state = RecallEvidence({"旧图入口": [known], DIRECTORY: [person]})
     edge = {"id": "S|1", "src": "M|2", "dst": "S|1", "rel": "supports", "preview": "摘要"}
-    raw = {"S|1": {"id": "S|1", "body": "新" * 5100}, "walk:M|2": [edge],
+    raw = {"S|1": {"id": "S|1", "body": "新" * 7100}, "walk:M|2": [edge],
            "semantic": [known] * 20, DIRECTORY: [person], "raw": {"matches": {}, "exchange": []}}
     a = state.project(raw, 0, 6000)
     assert len(recall.packed(a)) <= 6000
     assert a["semantic"][0] == "S|1" and a[DIRECTORY] == []
     assert a["walk:M|2"][0]["rel"] == "supports" and "preview" not in a["walk:M|2"][0]
     assert state.project({"S|1": {"already_read": True}}, 0, 6000)["S|1"] == {"already_read": True}
+    assert len(a["S|1"]["body"]) > 3000
     page = state.project({"S|1": raw["S|1"]}, a["S|1"]["next_read_offset"], 6000)
     assert a["S|1"]["body"] + page["S|1"]["body"] == raw["S|1"]["body"]
+    wide = {"walk:S|1": [dict(id=f"M|{i}", preview="字" * 220) for i in range(20)],
+            "next_offset": {"walk:S|1": 30}}
+    partial = state.project(wide, 0, 650, page_offset=10)
+    assert 0 < len(partial["walk:S|1"]) < 20
+    assert partial["next_offset"]["walk:S|1"] == 10 + len(partial["walk:S|1"])
+    assert len(recall.packed(partial)) <= 650
+    hits = [dict(id=f"{region}|semantic:{i}", preview="字" * 220)
+            for i in range(5) for region in "MK"]
+    partial = state.project({"semantic": hits}, 0, 900, page_offset=10)
+    assert len(partial["semantic"]) == 3
+    assert partial["next_offset"]["semantic"] == 11
 
 
 def test_slow_lookup_reserves_final_turn_and_allows_explicit_empty(monkeypatch, tmp_path):
@@ -176,10 +188,13 @@ def test_recall_folds_witness_and_handle_but_reopens_new_revision():
 
 def test_recall_transcripts_preserve_authors_and_hide_media_bytes():
     from mr_memory.agent import _expand_message_tables
-    from mr_memory.network.recall_view import message, transcript
+    from mr_memory.network.recall_view import message, prose, transcript
     from mr_memory.request_context import RequestContext
     svg = "<svg>" + "path " * 1700 + "</svg>"
     encoded = "data:image/png;base64," + "QUJD" * 2000
+    long_url = "https://example.org/" + "identifier-" * 32
+    assert prose(long_url) == long_url
+    assert prose("开头" + "略" * 3000 + "结尾", 4) == "开头…结尾"
     source = [dict(id=i, sender_id=str(i % 2), sender_name="同名", role="USER", sent_at=1700000000+i,
                    plain_text="前" + svg + encoded + "后", content=[]) for i in range(10)]
     rows = [message(r, {"0":"u1", "1":"u2"}, 420) for r in source]
@@ -192,6 +207,26 @@ def test_recall_transcripts_preserve_authors_and_hide_media_bytes():
         {"type":"text","text":"可见"}, {"thought":True,"text":"私有"}, {"inlineData":{"data":encoded}}]}]))
     assert recall.visible_turn(ctx, 0) == {"role":"assistant", "text":"可见"}
     assert recall.visible_turn(ctx, 1)["status"] == "out_of_range"
+    ctx.sections["conversation"][0]["content"][0]["text"] = "词" * 900 + "末尾"
+    first = recall.visible_turn(ctx, 0)
+    assert recall.visible_turn(ctx, 0, first["next_read_offset"])["text"] == "末尾"
+
+
+def test_explicit_reads_and_more_literal_hits_are_reachable(tmp_path):
+    with closing(Store(tmp_path / "scope.db", "test:GroupMessage:one")) as store:
+        for i in range(1, 20):
+            store.append_message(dict(platform_id="test", group_id="one", sender_id="alice",
+                                      sender_name="Alice", sent_at=i, message_id=str(i), plain_text="topic"))
+        keys = [f"E|message:{i}" for i in range(1, 20)]
+        request = {"read": keys, "walk": keys, "queries": ["a", "b", "c", "d", "topic"],
+                   "people": ["missing" + str(i) for i in range(8)] + ["u0001"]}
+        result = recall.lookup(store, request, [], "", (20, 20))
+        assert result[keys[-1]]["body"] == "topic" and "walk:" + keys[-1] in result
+        assert result["raw"]["matches"]["topic"] == keys[-3:][::-1]
+        request["offset"] = result["raw"]["next_offset"]["topic"]
+        assert recall.lookup(store, request, [], "", (20, 20))["raw"]["matches"]["topic"] == keys[-6:-3][::-1]
+        assert len(recall.lookup(store, {"queries": ["topic"], "limit": 9}, [], "", (20,20))["raw"]["matches"]["topic"]) == 9
+        assert store.recent(0) == []
 
 
 def test_exact_witness_without_embedding_opens_image_and_exchange(tmp_path):
@@ -221,6 +256,12 @@ def test_exact_witness_without_embedding_opens_image_and_exchange(tmp_path):
         assert all(r["at"]<200 for r in rows.values())
         assert original_image(store,f"E|message:{photo_id}",cutoff,tmp_path).startswith("data:image/png;")
         quote = [{"type":"reply", "content":[{"type":"image","path":str(photo)}]}]
+        photos = []
+        for n in range(3):
+            shot = tmp_path / f"media_image_{n}.png"
+            shot.write_bytes(photo.read_bytes() + bytes([n]))
+            photos.append({"type": "image", "path": str(shot)})
+        assert len(current_pictures(photos, tmp_path)) == 6
         pixels = current_pictures(quote, tmp_path)
         assert pixels[0]["text"] == "本轮引用消息附图"
         assert pixels[1]["image_url"]["url"] == original_image(store,f"E|message:{photo_id}",cutoff,tmp_path)
@@ -379,7 +420,7 @@ def test_scope_consumes_once_and_reopens_with_evidence(tmp_path, width, migrated
         assert entrances["当前"]["platform_nickname"] == "平台名"
         assert entrances["当前"]["sender_name"] == (card or "平台名")
         assert list(entrances)[-2:] == ["近期", "当前"]
-        assert len(entrances["旧图入口"]) <= 31
+        assert len(json.dumps([entrances["旧图入口"], entrances["路径"]], ensure_ascii=False)) <= recall.ROUND_CHARS
         assert entrances["人物候选"] == ["u0001"]
         assert any(v["region"] == "S" for v in entrances["旧图入口"])
         store.forget("alice")

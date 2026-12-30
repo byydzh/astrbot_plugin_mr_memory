@@ -3,7 +3,7 @@
 from .base import packed
 from .support import advance, redirect, remove, release
 from .storage import opened
-from .projection import repair, month_ranks
+from .projection import repair
 
 
 def token(db, account):
@@ -114,6 +114,14 @@ def captured(store, row):
     prior = db.execute("SELECT at,revision FROM node WHERE id=?", (k,)).fetchone()
     if prior and prior[1] == row["revision_no"]:
         return
+    net = opened(db)
+    net.touched = {k}
+    if prior and prior[0] != at:
+        prev = db.execute("SELECT dst FROM edge WHERE src=? AND rel='adjacent'", (k,)).fetchall()
+        nxt = db.execute("SELECT src FROM edge WHERE dst=? AND rel='adjacent'", (k,)).fetchall()
+        db.execute("DELETE FROM edge WHERE rel='adjacent' AND (src=? OR dst=?)", (k, k))
+        if len(prev) == len(nxt) == 1 and prev[0][0] != nxt[0][0]:
+            net._link(nxt[0][0], prev[0][0], "adjacent", prior[0], False)
     db.execute(
         """INSERT INTO node VALUES(?,'E','message',?,?,?,'ACTIVE',?)
        ON CONFLICT(id) DO UPDATE SET body=excluded.body,at=excluded.at,subjects=excluded.subjects,
@@ -121,15 +129,8 @@ def captured(store, row):
         (k, val["text"], at, packed([val["uid"]]), row["revision_no"]),
     )
     db.execute("INSERT OR IGNORE INTO subject VALUES(?,?)", (val["uid"], k))
-    net = opened(db)
-    net.touched = {k}
-    prev = db.execute(
-        """SELECT id,at FROM node WHERE region='E' AND kind='message' AND status='ACTIVE'
-            AND at BETWEEN ? AND ? AND id<>? ORDER BY at DESC,rowid DESC LIMIT 1""",
-        (at - 600, at, k),
-    ).fetchone()
-    if prev:
-        net._link(k, prev[0], "adjacent", at, False)
+    if not prior or prior[0] != at:
+        net.timeline(k, at)
     if val["reply"] and net.read(val["reply"]):
         net._link(k, val["reply"], "REPLY_TO", at, True)
     if prior:
@@ -138,7 +139,7 @@ def captured(store, row):
         net.touched.update(merge_deliveries(db, row["id"]))
         if k not in net.touched or not net.read(k):
             net.touched.discard(k)
-    repair(db, net.touched, month_ranks(db))
+    repair(db, net.touched)
 
 
 def catch_up(store):
@@ -181,7 +182,6 @@ def invalidate(store, mids, account=None):
         for r in db.execute("""SELECT src FROM edge WHERE dst IN mr_invalid_graph
               UNION SELECT dst FROM edge WHERE src IN mr_invalid_graph""")
     }
-    far = month_ranks(db)
     for key, rev in db.execute(
         "SELECT id,revision FROM node WHERE id IN mr_invalid_graph AND region!='E'"
     ).fetchall():
@@ -203,4 +203,4 @@ def invalidate(store, mids, account=None):
         db.execute("DELETE FROM imported_detail WHERE id IN mr_invalid_graph")
     db.execute("""DELETE FROM mr_network_run_changes WHERE EXISTS (SELECT 1 FROM json_tree(diff) j
                     JOIN mr_invalid_graph x ON x.id=j.atom)""")
-    repair(db, touched, far)
+    repair(db, touched)

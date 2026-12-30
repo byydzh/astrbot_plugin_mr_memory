@@ -46,7 +46,7 @@ flowchart LR
         M["M 区 · 经历与跨期桥"]
         S["S 区 · 人物、关系与群内氛围"]
         K["K 区 · 知识、适用范围与边界"]
-        L1["提取一级经历，写入 M 与 K 镜像"]
+        L1["提取一级经历，写入 M"]
         Merge["检索旧图，决定新增、修订或撤回"]
         E --> L1 --> Merge
         Merge --> M
@@ -65,9 +65,13 @@ flowchart LR
 | 脑区 | 职责定位 | 典型节点类型 | 溯源与演化方式 |
 | --- | --- | --- | --- |
 | **E · 原话依据** | 保存群友发言、机器人回复和管理员补充，并记录可解析的引用 | `message` | 按地址回查原话、作者与时间；同一消息的修订及个人遗忘请求会影响可读内容 |
-| **M · 经历与跨期桥** | 将发言提炼为一级经历，并连接跨期事件或共同主题 | `episode`、`event`、`semantic`、`bridge`、`field` | 一级经历通过 `source` 指回原话。活跃桥引用新旧跨月经历时，系统可在两者间投影捷径 |
+| **M · 经历与跨期桥** | 将发言提炼为一级经历，并连接跨期事件或共同主题 | `episode`、`event`、`semantic`、`bridge`、`field` | 一级经历通过 `source` 指回原话。活跃桥按经历的证据时间连接相邻锚点。同月也可连接，跨月单独标记 |
 | **S · 熟人社会脑** | 持续形成对群员个体、人际关系、熟悉度与群内氛围的理解 | `observation`、`understanding`、`relationship`、`situated_knowledge`、`atmosphere`、`familiarity` | 同址更新并保存 `history` 修订版本链 |
-| **K · 规则与边界** | 记录知识、适用情境与纠偏边界 | `content`、`scope`、`veto` | 除这些上层节点外，K 区还保留一级经历的镜像。可沿 `same_l1` 到 M 地址，或沿 `witness` 回查上层节点的依据 |
+| **K · 规则与边界** | 记录知识、适用情境与纠偏边界 | `content`、`scope`、`veto` | 沿 `anchor` 回查 M 区的一级经历，沿 `witness` 回查原话。更正边保留否定方向 |
+
+自动回忆按问题和参与者交替展开相邻记忆。节点连接数与传播跳数没有固定上限。首轮按实际文本长度分配空间，后续可按地址查全文、按需调整查询页大小。仅供查证的原话仍可沿边查看。被接替的认识保留为历史，退出自动传播。
+
+升级后首次夜间或手动整理会按现有依据更新可用连接，补齐共享原话的经历之间缺失的局部连接。此步骤在各群自己的数据库中完成，无需重新生成旧文本或向量。
 
 ## 内置管理控制台
 
@@ -124,7 +128,7 @@ flowchart LR
 | `local_serving_enabled` | `true` | 开启回答前潜意识回忆，向 AstrBot 主回复模型注入语义背景 |
 | `local_serving_reader_provider_id` | `""` | 独立指定回答前记忆模型；留空沿用 `subconscious_provider_id` |
 | `local_serving_reader_thinking_mode` | `"disabled"` | 仅限回答前回忆。直连 Gemini 或 DeepSeek 可选「沿用提供商设置」或「由模型决定」（每轮省略思考参数）。旧值 `disabled` / `enabled` 指定 DeepSeek 关 / 开，Gemini 沿用提供商设置。其他接口沿用提供商设置。 |
-| `max_loop_steps` | `4` | 回答前回忆的总轮数上限，包含最后的正文交付轮。每轮最多执行两次查图，可提前交付。 |
+| `max_loop_steps` | `4` | 回答前回忆的总轮数上限，包含最后的正文交付轮。同时最多执行两次查图，其余请求按序排队，可提前交付。 |
 | `memory_max_tokens` | `8192` | 回答前单轮记忆模型输出 Token 上限 |
 | `recent_messages` | `24` | 为本轮回忆准备的近期群消息条数；更早材料可另行检索 |
 | `local_serving_max_chars` | `12000` | 注入给主回复模型的语义背景字符上限 |
@@ -143,7 +147,7 @@ flowchart LR
 | `maintenance_interval_seconds` | `86400` | 消息不足条数时，从最早待处理消息算起，达到此秒数也满足积累条件 |
 | `background_interval_seconds` | `60` | 后台检查待处理工作与索引的间隔（秒） |
 | `distillation_max_messages` | `80` | 每批最多整理的待处理消息数 |
-| `distillation_max_output_tokens` | `384000` | 后台单次输出 Token 上限；四区整理还按提取或整合阶段的材料量缩小单次请求值 |
+| `distillation_max_output_tokens` | `384000` | 后台单次输出 Token 上限，按材料量起算，截断后可在额度内增加 |
 | `distillation_thinking_mode` | `"enabled"` | 后台整理思考模式（直连 DeepSeek 时生效） |
 | `maintenance_llm_timeout_seconds` | `3600` | 后台模型调用的异常超时（秒） |
 | `private_daily_token_budget` | `500000` | 每群滚动 24 小时后台整理 Token 额度；`0` 表示不限 |

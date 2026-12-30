@@ -1,6 +1,5 @@
 """Incremental writes and inspection against the migrated Plan D address space."""
 
-import math
 import hashlib
 import json
 import sqlite3
@@ -8,6 +7,14 @@ import sqlite3
 
 def packed(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def excerpt(text, limit):
+    """Keep questions after pasted material and corrections at the end."""
+    if not limit or len(text) <= limit:
+        return text
+    head = limit // 2
+    return text[:head] + "…" + text[head - limit:]
 
 
 class Network:
@@ -29,7 +36,7 @@ class Network:
             )
         ]
 
-    def openings(self, actors, per_actor=4, limit=16, *, recall_clock=False, targets=()):
+    def openings(self, actors, per_actor=None, limit=None, *, recall_clock=False, targets=(), by_actor=False, relevance=None):
         order = "mr_recency(n.id,n.at)" if recall_clock else "n.at"
         actors = list(dict.fromkeys(actors))
         if not actors:
@@ -44,25 +51,34 @@ class Network:
             matched.update(group)
             # Fetch the actor's S rows once, regardless of the number of bound accounts.
             rows = self.db.execute(f"""SELECT DISTINCT n.id,n.kind,n.body,n.revision,n.subjects,
-                {order},(SELECT count(*) FROM edge e WHERE e.src=n.id AND e.rel IN
+                n.status,{order},(SELECT count(*) FROM edge e WHERE e.src=n.id AND e.rel IN
                   ('backed_by','witness','interprets','grounded_in','anchor','inherits')
                   AND EXISTS(SELECT 1 FROM node w WHERE w.id=e.dst AND w.status='ACTIVE'))
                 FROM subject s JOIN node n ON n.id=s.id
                 WHERE s.account IN ({','.join('?' for _ in group)}) AND s.id GLOB 'S|*'
-                AND n.status='ACTIVE'""", tuple(group))
+                AND n.status IN ('ACTIVE','CONFLICTED') AND n.id NOT IN withdrawn""", tuple(group))
             items = []
-            for key, kind, body, rev, people, stamp, count in rows:
-                pair = actor == actors[0] and bool(other.intersection(json.loads(people)))
-                # Logarithmic evidence and revision credit; a heavily cited S can still age out.
-                merit = (stamp or 0) / 86400 + math.log2(rev * (1 + count))
-                items.append(((pair, merit, key), dict(id=key, kind=kind, preview=body[:220], revision=rev)))
-            pages.append([v for _, v in sorted(items, reverse=True)[:per_actor]])
+            for key, kind, body, rev, people, status, stamp, count in rows:
+                subjects = json.loads(people)
+                pair = actor == actors[0] and bool(other.intersection(subjects))
+                # Start from the speaker’s actual account. Other participants can
+                # use their most relevant bound account, including before a migration.
+                local_speaker = by_actor and actor == actors[0] and actor in subjects
+                items.append(((pair, local_speaker), stamp or 0, count, key, kind, body, rev, status))
+            # Revision count isn't testimony. Use the query itself when ranking a
+            # specific conversation, and the effective clock for unscored browsing.
+            items.sort(key=lambda r: (r[0], relevance.get(r[3], -1) if relevance else 0,
+                                      r[1], r[2], r[5], r[3]), reverse=True)
+            pages.append([dict(id=k, kind=kind, preview=excerpt(body, 220), revision=rev, status=status)
+                          for _, _, _, k, kind, body, rev, status in items[:per_actor]])
+        if by_actor:
+            return pages
         result = {}
-        for i in range(per_actor):
+        for i in range(max(map(len, pages), default=0)):
             for page in pages:
                 if i < len(page):
                     result[page[i]["id"]] = page[i]
-                    if len(result) >= limit:
+                    if limit is not None and len(result) >= limit:
                         return list(result.values())
         return list(result.values())
 
@@ -80,7 +96,7 @@ class Network:
                 list(e) for e in self.db.execute("SELECT src,dst,rel FROM edge_basis WHERE src=?", (key,))]
         return node
 
-    def walk(self, key, start=0, size=12):
+    def walk(self, key, start=0, size=None, *, active_only=False):
         # Stored direction and availability travel with each edge, including source-only links.
         if not self.read(key):
             return []
@@ -91,14 +107,30 @@ class Network:
             union all
             select e.src,e.dst,e.rel,e.bin,e.active,e.direct,n.id,n.kind,n.body,n.revision,n.status
             from edge e join node n on n.id=e.src where e.dst=? and e.src<>e.dst)
-            where status<>'INVALIDATED' order by active desc,direct desc,src,dst,rel limit ? offset ?""",
-            (key, key, min(32, max(1, size)), max(0, start)),
+            where status not in ('INVALIDATED','RETRACTED') and id not in withdrawn
+            and (?=0 or active) order by active desc,direct desc,src,dst,rel limit ? offset ?""",
+            (key, key, int(active_only), -1 if size is None else max(0, size), max(0, start)),
         )
         return [
-            {k: v for k, v in dict(r).items() if k != "body"} | {"preview": r["body"][:220]}
+            {k: v for k, v in dict(r).items() if k != "body"} | {"preview": excerpt(r["body"], 220)}
             for r in rows
-            if r["id"] not in self.withdrawn and r["status"] != "RETRACTED"
         ]
+
+    def timeline(self, key, at):
+        """Connect actual neighbours in the message timeline, including a late insert."""
+        neighbours = []
+        for sign, order in (("<", "DESC"), (">", "ASC")):
+            row = self.db.execute(f"""SELECT id FROM node WHERE region='E' AND kind='message'
+                AND status='ACTIVE' AND (at,rowid){sign}(?,(SELECT rowid FROM node WHERE id=?))
+                ORDER BY at {order},rowid {order} LIMIT 1""", (at, key)).fetchone()
+            neighbours.append(row[0] if row else None)
+        before, after = neighbours
+        if after and before:
+            self.db.execute("DELETE FROM edge WHERE src=? AND dst=? AND rel='adjacent'", (after, before))
+        if before:
+            self._link(key, before, "adjacent", at, False)
+        if after:
+            self._link(after, key, "adjacent", at, False)
 
     def apply(self, batch, at, material, old, output):
         """Advance the input cursor and graph as one transaction. Replayed batches are idempotent."""
@@ -124,15 +156,6 @@ class Network:
             "raw": [],
         }
         with self.db:
-            previous = (
-                self.db.execute(
-                    """select id,at from node where region='E' and kind='message'
-                and at<=? order by at desc limit 1""",
-                    (material[0]["at"],),
-                ).fetchone()
-                if material
-                else None
-            )
             for raw in material:
                 key = raw["id"]
                 if self.read(key):
@@ -148,18 +171,15 @@ class Network:
                         raise ValueError("Original address changed before consolidation: " + key)
                     known.add(key)
                     receipt["raw"].append(key)
-                    previous = (key, raw["at"])
                     continue
                 self.db.execute(
                     "insert into node values(?,?,?,?,?,?,?,1)",
                     (key, "E", "message", raw["text"], raw["at"], packed([raw["uid"]]), "ACTIVE"),
                 )
                 self.db.execute("insert into subject values(?,?)", (raw["uid"], key))
-                if previous and 0 <= raw["at"] - previous[1] <= 600:
-                    self._link(key, previous[0], "adjacent", at, True)
+                self.timeline(key, raw["at"])
                 if raw.get("reply") and self.read(raw["reply"]):
                     self._link(key, raw["reply"], "REPLY_TO", at, True)
-                previous = (key, raw["at"])
                 known.add(key)
                 receipt["raw"].append(key)
             for i, op in enumerate(changes):

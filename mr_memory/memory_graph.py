@@ -214,7 +214,7 @@ class MemoryGraph:
                 AND json_extract(e.attributes_json,'$.target_ref.id')=r.id) """
             prefix_args = [self.umo, *accounts, *related_args, self.umo]
             clauses.append("(m.kind,m.id) IN (SELECT kind,id FROM related)")
-        rows = self.store._rows(prefix + "SELECT m.kind,m.id FROM mr_memory_objects m WHERE " + " AND ".join(clauses) + " ORDER BY m.updated_at DESC,m.kind,m.id DESC LIMIT ? OFFSET ?", [*prefix_args, *args, max(1, min(500, int(limit))), max(0, int(offset))])
+        rows = self.store._rows(prefix + "SELECT m.kind,m.id FROM mr_memory_objects m WHERE " + " AND ".join(clauses) + " ORDER BY m.updated_at DESC,m.kind,m.id DESC LIMIT ? OFFSET ?", [*prefix_args, *args, max(1, int(limit)), max(0, int(offset))])
         return [self.get(r["kind"], r["id"], include_sources=include_sources) for r in rows]
 
     def graph(self, node_id=None, terms=(), limit=12, *, ref=None, related_account_id=None, include_sources=False,
@@ -262,12 +262,12 @@ class MemoryGraph:
             if related_account_id is not None and not any(r["sender_id"] in self.store.linked_accounts(related_account_id) for r in self.store.messages(value["source_ids"])):
                 continue
             values.append(value)
-            if len(values) >= max(0, int(offset)) + max(1, min(500, int(limit))):
+            if len(values) >= max(0, int(offset)) + max(1, int(limit)):
                 break
         return values[max(0, int(offset)):]
 
     def navigate(self, *, cue=None, aspect=None, ref=None, limit=12, offset=0):
-        limit, offset = max(1, min(100, int(limit))), max(0, int(offset))
+        limit, offset = max(1, int(limit)), max(0, int(offset))
         if ref:
             ref = reference(ref)
             links = self.graph(ref=ref, limit=limit + 1, offset=offset)

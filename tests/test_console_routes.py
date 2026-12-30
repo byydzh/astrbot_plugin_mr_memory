@@ -4,6 +4,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+
 from astrbot.api.star import Context
 from astrbot_plugin_mr_memory import main
 from astrbot_plugin_mr_memory.mr_memory import console
@@ -74,11 +76,23 @@ async def exercise_routes(root):
         with patch.object(plugin, "consolidate", new_callable=AsyncMock, return_value={"status":"idle"}) as trigger:
             assert (await call("distill", "POST", **old))["status"] == "idle"
             trigger.assert_awaited_once_with(store, force=True)
+        with patch("astrbot_plugin_mr_memory.mr_memory.network.writer.consolidate", side_effect=ValueError("invalid")):
+            with pytest.raises(ValueError, match="invalid"):
+                await plugin.learn(store, force=True)
+        assert plugin.learning_status[store.umo]["background"] == {"status": "error", "reason": "ValueError"}
         assert (await call("reset_conversation", "POST", **old))["preserved_messages"] == 1
         assert (await call("recover_history", "POST", **old))["queued"]
         assert store.umo in plugin.history.requested
         assert not (await call("migration", **new))["bound"]
-        assert (await call("migration_bind", "POST", {"legacy_scope":old["scope_id"]}, **new))["imported_messages"] == 1
+        task = asyncio.current_task()
+        plugin.requests[task] = store.umo
+        try:
+            with pytest.raises(ValueError, match="记忆任务正在运行"):
+                await plugin.bind_scope(current, store)
+            plugin.requests[task] = "old:GroupMessage:another"
+            assert (await call("migration_bind", "POST", {"legacy_scope":old["scope_id"]}, **new))["imported_messages"] == 1
+        finally:
+            plugin.requests.pop(task)
         await call("migration_member", "POST", {"account_id":"OPEN1","legacy_id":"100"}, **new)
         assert (await call("migration", **new))["matches"]["OPEN1"]["method"] == "manual"
         manual = {"request_id": "test-note", "messages": [{"text": "记录刚才的称呼", "mentioned_account_ids": ["100"],

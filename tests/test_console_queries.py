@@ -50,7 +50,7 @@ def test_replay_clock_never_becomes_an_update_time(scope):
         add_node(db, "K|old", "episode", 900)
         add_node(db, "S|live", "understanding", 200)
         add_node(db, "S|recorded", "understanding", 90)
-        # One latest S seed. The older recorded S is reachable by an actual link.
+        # Unscored browsing must also use the corrected clock for linked nodes.
         db.execute("""INSERT INTO edge(src,dst,rel,bin,active,direct)
                       VALUES('S|live','S|recorded','interprets','inside',1,0)""")
         add_node(db, "E|message:1", "message", 100)
@@ -169,7 +169,10 @@ def test_graph_backbone_samples_old_bridges_and_global_hubs(scope):
                 edge(f"M|new{i-1}", f"M|new{i}", "local", dec + i)
     default = call(page, "graph")
     assert default == call(page, "graph", view="recent", limit="80")
-    assert all(e["source_key"].startswith("M|new") for e in default["edges"])
+    # Don't discard older links just because 40% of the requested page is exhausted.
+    assert len(default["edges"]) == 51
+    assert all(e["source_key"].startswith("M|new") for e in default["edges"][:44])
+    assert all(not e["source_key"].startswith("M|new") for e in default["edges"][44:])
     sampled = call(page, "graph", view="backbone", limit="2")
     assert (sampled["edges"][0]["source_key"], sampled["edges"][0]["target_key"]) == ("M|a", "M|b")
     assert sampled["edges"][1]["source_key"] == "S|hub"

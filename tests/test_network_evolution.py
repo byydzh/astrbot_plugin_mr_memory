@@ -1,6 +1,7 @@
 """Structural contracts, independent of the corpus and the names used during evaluation."""
 
 import json
+import time
 from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -75,6 +76,8 @@ def test_revisions_release_support_and_reproject_while_history_is_readable(scope
         [dict(source=k, target=a, relation="corrects", basis=[b])],
     )
     assert not waiting.still_visible(s, mark)
+    assert not waiting.still_visible(s, mark, {k})
+    assert waiting.still_visible(s, mark, {c})
     assert not db.execute("SELECT 1 FROM edge WHERE src=? AND dst=? AND rel='source'", (k, a)).fetchone()
     with db:
         prepare(db)
@@ -135,10 +138,42 @@ def test_delivery_identity_and_reflection(scope, reverse):
     check_invariants(s.db)
 
 
-def test_night_budget_persists_and_counts_inspections(scope):
-    for _ in range(8):
-        assert writer.integration_available(scope, True)
-    assert not writer.integration_available(scope, True)
+def test_delayed_reply_reaches_the_actual_answer_instead_of_the_latest_three_messages(scope):
+    from mr_memory.network.reflection import trace_rows
+
+    append(scope, 1)
+    rid = scope.record_run("foreground", 101, dict(request_id="1"))
+    append(scope, 2, "BOT", "answer", 1, "sent")
+    for mid in range(3, 8):
+        append(scope, mid, text="talk")
+    append(scope, 8, "BOT", "different answer", 7, "sent")
+    last = append(scope, 100000, text="correction", reply=2)["id"]
+    rows = {f"E|message:{mid}": {"at": 100 + mid} for mid in range(1, 9)}
+    follow = trace_rows(scope, rows, last)[rid]["feedback"]
+    assert [r[0] for r in follow] == [3, 4, 5, 6, 7]
+    evidence = trace_rows(scope, {f"E|message:{last}": {"at": 100100}}, last)
+    assert evidence[rid]["feedback"][-1][-1] == "correction"
+
+
+def nightly(answers, *, batch=500, budget=500000):
+    async def turn(*args, **kwargs):
+        value = next(script)
+        if callable(value):
+            value = value()
+        if isinstance(value, SimpleNamespace):
+            return value
+        return SimpleNamespace(completion_text=json.dumps(value), usage={"input_other": 100, "output": 20})
+
+    script = iter(answers)
+    agent = SimpleNamespace(max_output_tokens=4000, timeout_seconds=5, _model_turn=AsyncMock(side_effect=turn))
+    return SimpleNamespace(
+        config=dict(embedding_enabled=True, distillation_max_messages=batch, private_daily_token_budget=budget),
+        agent=lambda *a, **kw: agent,
+        embedder=SimpleNamespace(
+            model_id="space", dimensions=2, texts=AsyncMock(side_effect=lambda rows: [[1., 0.] for _ in rows]),
+            query=AsyncMock(return_value=[1., 0.]),
+        ),
+    )
 
 
 def test_two_bridges_release_one_at_a_time(scope):
@@ -163,54 +198,141 @@ def test_two_bridges_release_one_at_a_time(scope):
 
 
 @pytest.mark.asyncio
-async def test_split_inspect_and_complete_only_at_last_commit(scope):
-    for i in range(1, 14):
+async def test_night_resumes_old_tickets_and_settles_each_extraction(scope):
+    db = scope.db
+    for i in range(1, 638):
         append(scope, i, text="topic " + str(i))
-    answers = [
-        {"items": [["episode", ["u0001"], str(i), [i], ["meaning"], []] for i in range(1, 14)]},
-        {"inspect": ["r1"]},
-        {"changes": [], "edges": [], "unresolved": ["not enough evidence"]},
-        {"changes": [], "edges": []},
-    ]
-    agent = SimpleNamespace(
-        max_output_tokens=4000,
-        timeout_seconds=5,
-        _model_turn=AsyncMock(
-            side_effect=[
-                SimpleNamespace(completion_text=json.dumps(item), usage={"output": 20}) for item in answers
-            ]
-        ),
-    )
-    plugin = SimpleNamespace(
-        config=dict(embedding_enabled=True, distillation_max_messages=50, private_daily_token_budget=200000),
-        agent=lambda *a, **kw: agent,
-        embedder=SimpleNamespace(
-            model_id="space",
-            dimensions=2,
-            texts=AsyncMock(side_effect=lambda rows: [[1.0, 0.0] for _ in rows]),
-        ),
-    )
+    assert len(scope.recent(637)) == 637
+    assert len(scope.context(message_id=637, before=120)) == 121
+    prefix = time.strftime("night-call-%Y%m%d-")
+    with db:
+        db.executemany("INSERT INTO batch VALUES(?,0,'{}')", [(prefix + str(i),) for i in range(1, 9)])
+
+    def items(n):
+        return {"items": [["episode", ["u0001"], str(i) + "文" * 1400, [i], ["x", "y", "z"], []]
+                          for i in range(1, n + 1)]}
+
+    def live_reply():
+        append(scope, 638, "SYSTEM", "same", 1, "generated")
+        append(scope, 639, "BOT", "same", 1, "sent")
+        return {"changes": [dict(id="+a", region="S", kind="understanding", subjects=["u0001"],
+                                 text="initial", basis=["m1", "m18"])], "edges": [], "unresolved": ["unclear"]}
+
+    requested = [f"r{i}" for i in range(1, 19)] + [f"m{i}" for i in range(1, 6)]
+    plugin = nightly([items(18), items(7), {"inspect": [*requested, "r1"]},
+                      {"inspect": ["m6"]}, live_reply, {"changes": [], "edges": []}])
 
     async def step():
         result = await writer.consolidate(plugin, scope, True)
-        check_invariants(scope.db)
+        check_invariants(db)
         return result
 
-    assert (await step())["written_count"] == 13
-    assert (await step())["unresolved"]
-    assert scope.db.execute("select count(*) from network_l1_pending").fetchone()[0] == 1
-    assert (
-        scope.db.execute("select count(*) from message_processing where status='DISTILLED'").fetchone()[0]
-        == 0
-    )
+    assert (await step())["written_count"] == 18
+    assert (await step())["written_count"] == 7
+    assert db.execute("SELECT count(*) FROM network_l1_pending").fetchone()[0] == 25
+    assert (await step())["unresolved"] == ["unclear"]
+    assert db.execute("SELECT count(*) FROM network_consumed").fetchone()[0] == 500
+    assert db.execute("SELECT count(*) FROM network_l1_pending").fetchone()[0] == 7
     assert (await step())["status"] == "completed"
-    assert (
-        scope.db.execute("select count(*) from message_processing where status='DISTILLED'").fetchone()[0]
-        == 13
-    )
-    assert scope.db.execute("select count(*) from batch where k like 'night-call-%'").fetchone()[0] == 3
-    assert agent._model_turn.await_count == 4
-    assert "查旧补充" in agent._model_turn.await_args_list[2].args[0][0]["content"]
+    assert db.execute("SELECT count(*) FROM message_processing WHERE status='DISTILLED'").fetchone()[0] == 637
+    assert db.execute("SELECT count(*) FROM network_work").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM batch WHERE k LIKE 'night-call-%'").fetchone()[0] == 8
+    calls = plugin.agent()._model_turn.await_args_list
+    assert len(calls) == 6
+    inspected = json.loads(calls[4].args[0][0]["content"])
+    assert inspected["查旧补充"] == [*requested, "m6"]
+    assert db.execute("SELECT body FROM node WHERE region='S' AND status='ACTIVE'").fetchone()[0] == "initial"
+    assert scope.usage_total("background") == 720
+    assert scope.pending_status()["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_budget_and_changed_evidence_leave_real_work_pending(scope):
+    append(scope, 1)
+    def edit():
+        append(scope, 1, text="edited")
+        return {"changes": [], "edges": []}
+
+    plugin = nightly([{"items": [["episode", ["u0001"], "first", [1]]]}, edit,
+                      {"items": [["episode", ["u0001"], "edited", [1]]]}, {"changes": [], "edges": []}], budget=1)
+    assert (await writer.consolidate(plugin, scope, True))["status"] == "budget_exhausted"
+    plugin.agent()._model_turn.assert_not_called()
+    plugin.config["private_daily_token_budget"] = 5000
+    assert (await writer.consolidate(plugin, scope, True))["written_count"] == 1
+    assert 0 < plugin.agent()._model_turn.await_args.kwargs["max_output_tokens"] < 4000
+    plugin.config["private_daily_token_budget"] = 0
+    with pytest.raises(writer.StaleMaterial):
+        await writer.consolidate(plugin, scope, True)
+    assert not scope.db.execute("SELECT 1 FROM network_consumed").fetchone()
+    assert scope.db.execute("SELECT status FROM message_processing").fetchone()[0] == "PENDING"
+    await writer.consolidate(plugin, scope, True)
+    await writer.consolidate(plugin, scope, True)
+    assert not scope.db.execute("SELECT 1 FROM network_l1_pending").fetchone()
+    assert not scope.pending_status()["count"]
+    check_invariants(scope.db)
+
+
+@pytest.mark.asyncio
+async def test_night_splits_only_to_fit_group_allowance_and_settles_last_part(scope):
+    append(scope, 1)
+    long = "话" * 1500
+    plugin = nightly([{"items": [["episode", ["u0001"], long + suffix, [1]] for suffix in "ab"]},
+                      {"changes": [], "edges": []}, {"changes": [], "edges": []}], budget=11000)
+    await writer.consolidate(plugin, scope, True)
+    await writer.consolidate(plugin, scope, True)
+    assert scope.db.execute("SELECT count(*) FROM network_l1_pending").fetchone()[0] == 1
+    assert not scope.db.execute("SELECT 1 FROM network_consumed").fetchone()
+    assert (await writer.consolidate(plugin, scope, True))["status"] == "completed"
+    assert scope.db.execute("SELECT count(*) FROM network_consumed").fetchone()[0] == 1
+    check_invariants(scope.db)
+
+
+@pytest.mark.asyncio
+async def test_night_does_not_repay_for_a_generation_when_encoding_fails(scope):
+    append(scope, 1)
+    plugin = nightly([{"items": [["event", ["u0001"], "one", [1]]]}])
+    plugin.embedder.texts.side_effect = ValueError("not a vector")
+    with pytest.raises(RuntimeError, match="向量编码失败"):
+        await writer.consolidate(plugin, scope, True)
+    assert plugin.agent()._model_turn.await_count == 1
+    assert scope.pending_status()["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_bad_packet_cannot_block_another_extraction_or_burn_repeated_repair(scope):
+    append(scope, 1)
+    broken = {"changes": [{"id": "bogus", "basis": []}], "edges": []}
+    plugin = nightly([{"items": [["event", ["u0001"], "event", [1]]]}, broken, broken,
+                      {"items": [["event", ["u0001"], "new", [1]]]}, {"changes": [], "edges": []},
+                      {"changes": [], "edges": []}], budget=0)
+    await writer.consolidate(plugin, scope, True)
+    with pytest.raises(ValueError, match="unknown address"):
+        await writer.consolidate(plugin, scope, True)
+    plugin.config.update(learning_window_enabled=False, background_interval_seconds=60)
+    delayed = await writer.consolidate(plugin, scope, False)
+    assert delayed["status"] == "error" and delayed["next_start"] > time.time()
+    assert plugin.agent()._model_turn.await_count == 3
+    append(scope, 2)
+    assert (await writer.consolidate(plugin, scope, False))["phase"] == "extract"
+    assert (await writer.consolidate(plugin, scope, False))["phase"] == "integration"
+    assert dict(scope.db.execute("SELECT message_id,status FROM message_processing")) == {1: "FAILED", 2: "DISTILLED"}
+    await writer.consolidate(plugin, scope, True)
+    assert not scope.pending_status()["count"]
+    check_invariants(scope.db)
+
+
+@pytest.mark.asyncio
+async def test_actual_output_truncation_grows_within_configured_room(scope):
+    append(scope, 1)
+    cutoff = SimpleNamespace(completion_text='{"items":[', usage={"output": 3000},
+                             raw_completion={"stop_reason": "max_tokens"})
+    plugin = nightly([cutoff, {"items": [["event", ["u0001"], "ok", [1]]]}])
+    plugin.agent().max_output_tokens = 50000
+    result = await writer.consolidate(plugin, scope, True)
+    assert result["written_count"] == 1
+    calls = plugin.agent()._model_turn.await_args_list
+    assert calls[0].kwargs["max_output_tokens"] < calls[1].kwargs["max_output_tokens"] <= 50000
+    assert scope.usage_total("background") == 3120
 
 
 def test_source_fanout_does_not_isolate_successor(scope):
@@ -239,7 +361,7 @@ def test_source_fanout_does_not_isolate_successor(scope):
         db.execute(
             "select count(*) from edge where src=? and rel='source' and active", (episode,)
         ).fetchone()[0]
-        == 3
+        == 7
     )
     assert (
         db.execute(
@@ -248,6 +370,28 @@ def test_source_fanout_does_not_isolate_successor(scope):
         == 1
     )
     assert not db.execute("select 1 from edge where (src=? or dst=?) and active", (key, key)).fetchone()
+
+
+def test_url_paths_are_not_mentions(scope):
+    from mr_memory.network.recall import actors
+    append(scope, 1)
+    current = {"plain_text": "https://example.org/name"}
+    assert actors(scope, current, [])[0] == []
+    current["plain_text"] += "，name 在吗"
+    assert actors(scope, current, [])[0] == ["u0001"]
+
+
+def test_explicit_people_and_semantic_queries_reach_older_interpretations(scope):
+    from mr_memory.network.recall import lookup
+    append(scope, 1)
+    keys = apply(scope, 1, [dict(id=f"+{i}", region="S", kind="understanding", subjects=["u0001"],
+                                 basis=["E|message:1"], text=str(i)) for i in range(6)])
+    request = {"people": ["u0001"]}
+    front = lookup(scope, request, [[1., 0.]], "space")
+    assert front["next_offset"] == {"people": 4, "semantic": 4}
+    rest = lookup(scope, dict(request, offset=4), [[1., 0.]], "space")
+    for field in ("people", "semantic"):
+        assert {r["id"] for r in front[field] + rest[field]} == set(keys)
 
 
 def test_integration_candidates_surface_multiple_subject_s_fragments(scope):
@@ -273,5 +417,97 @@ def test_integration_candidates_surface_multiple_subject_s_fragments(scope):
     )
     found = candidates(scope.db, [op], [[[1.0, 0.0]]], {})[op["id"]]
     assert s_pair in found
-    assert len([k for k in (s_one, s_two, s_three) if k in found]) >= 2
+    assert set(found) == {s_pair, s_one, s_two, s_three}
+
+
+
+def test_old_projection_reopens_all_supported_paths_once(scope):
+    from mr_memory.network.support import migrate
+    from mr_memory.network.recall import lookup
+
+    append(scope, 1)
+    rows = [dict(id=f"+{i}", region="S", kind="preference", subjects=["u0001"],
+                 basis=["E|message:1"], text=str(i)) for i in range(15)]
+    keys = apply(scope, 1, rows, [dict(source=r["id"], target="E|message:1", relation="corrects")
+                                  for r in rows])
+    db = scope.db
+    db.execute("INSERT OR IGNORE INTO batch VALUES('support-v1',0,'{}')")
+    db.execute("DELETE FROM batch WHERE k='routing-v2'")
+    db.execute("UPDATE edge SET active=0 WHERE rel='corrects'")
+    migrate(db)
+    rev = db.execute("SELECT graph_rev FROM network_scope").fetchone()[0]
+    migrate(db)
+    assert db.execute("SELECT graph_rev FROM network_scope").fetchone()[0] == rev
+    check_invariants(db)
+    hits = lookup(scope, {"walk": ["E|message:1"], "limit": len(keys)}, [], "space")
+    assert {v["id"] for v in hits["walk:E|message:1"] if v["active"] and v["bin"] == "negative"} == set(keys)
+    assert not db.execute("SELECT 1 FROM edge WHERE bin='source_only' AND active").fetchone()
+
+
+def test_daily_shared_sources_and_revised_bridges(scope):
+    for i in (1, 2, 3, 4):
+        append(scope, i)
+    db = scope.db
+    db.execute("UPDATE node SET at=200000 WHERE id='E|message:4'")
+    rows = [dict(id=f"+{i}", region="M", kind="episode", subjects=["u0001"],
+                 basis=["E|message:1", f"E|message:{i}"], text=str(i)) for i in (2, 3, 4)]
+    a, b, c = apply(scope, 1, rows, vectors=[[1., 0.]] * 3)
+    assert {r[0] for r in db.execute("SELECT dst FROM edge WHERE src=? AND rel='local' AND active", (c,))} == {a, b}
+    bridge = dict(rows[0], kind="bridge", basis=[a, b])
+    k, = apply(scope, 2, [bridge])
+    apply(scope, 3, [dict(bridge, id=k, revision=1)], incoming_l1=[])
+    assert tuple(db.execute("SELECT bin,active FROM edge WHERE rel='bridge'").fetchone()) == ("inside", 1)
+    # A night after an upgrade also repairs already stored links with no re-encoding.
+    from mr_memory.network.support import migrate, remove
+    remove(db, [(c, a, "local"), (c, b, "local")], set())
+    db.execute("INSERT OR IGNORE INTO batch VALUES('support-v1',0,'{}')")
+    db.execute("DELETE FROM batch WHERE k='routing-v2'")
+    migrate(db)
+    check_invariants(db)
+    assert {r[0] for r in db.execute("SELECT dst FROM edge WHERE src=? AND rel='local' AND active", (c,))} == {a, b}
+    apply(scope, 4, [dict(rows[-1], id=c, revision=1, basis=["E|message:4"])], vectors=[[1., 0.]])
+    assert not db.execute("SELECT 1 FROM edge WHERE src=? AND rel='local'", (c,)).fetchone()
+
+
+def test_independent_cues_and_feedback_survive_a_stronger_hit(scope):
+    from mr_memory.network.integration import candidates, packet, nearest_old
+
+    append(scope, 1)
+    keys = apply(scope, 1, [dict(id=f"+{i}", region="K", kind="content", subjects=[],
+                                 basis=["E|message:1"], text=str(i)) for i in range(6)])
+    upsert_vectors(scope.db, keys, [[1., 0.], [.99, 0.], [.98, 0.], [0., .85], [-1., 0.], [0., -1.]])
+    trace = {3: dict(read=[keys[4]], hits=[keys[5]], handoff="a", answer=[], feedback=[])}
+    op = dict(id="M|delta:pending:1", kind="episode", revision=1, text="t", basis=["E|message:1"],
+              subjects=[], runs=[3], replies=[], cohort="delta:integrate-1-")
+    result = candidates(scope.db, [op], [[[1., 0.], [0., 1.]]], trace)
+    assert {keys[0], *keys[3:]} <= set(result[op["id"]])
+    data, ids = packet(scope.db, [op], result, trace)
+    assert {ids[k] for k in next(v for k,v in data.items() if k.startswith("反思"))[3][-1]} == set(keys[4:])
+    assert set(nearest_old(scope, [1., 0.], set(keys[:3]))) == {keys[3], keys[5]}
+
+
+
+def test_walk_has_no_beam_or_hop_ceiling_and_keeps_polarity(scope):
+    from mr_memory.network.recall import entrance
+    append(scope, 1)
+    rows = [dict(id=f"+{i}", region="S", kind="understanding", subjects=["u0001"],
+                 basis=["E|message:1"], text=str(i)) for i in range(8)]
+    links = [dict(source=a["id"], target=b["id"], relation="corrects" if not i else "related")
+             for i, (a, b) in enumerate(zip(rows, rows[1:]))]
+    keys = apply(scope, 1, rows, links)
+    entries, paths = entrance(opened(scope.db), [[keys[0]]], {}, {}, set(), 0)
+    assert [v["id"] for v in entries] == keys
+    assert paths[0][-1] == "negative"
+    assert [p[0] for p in paths] == list(range(1, len(keys)))
+
+
+def test_out_of_order_chat_across_a_gap_keeps_exact_adjacency(scope):
+    from mr_memory.network.raw_recall import literal_exchange
+    for mid in (1, 6000, 2000):
+        append(scope, mid, text="line" + str(mid))
+    db = scope.db
+    assert {tuple(r) for r in db.execute("SELECT src,dst FROM edge WHERE rel='adjacent' AND active")} == {
+        ("E|message:2", "E|message:3"), ("E|message:3", "E|message:1")}
+    result = literal_exchange(opened(db), scope.umo, ["line2000"], [], (7000, 0))
+    assert [v["id"] for v in result["exchange"]] == ["E|message:1", "E|message:3", "E|message:2"]
 

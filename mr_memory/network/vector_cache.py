@@ -1,5 +1,6 @@
 """Bounded exact-search blocks. SQLite owns visibility, versions and all vectors."""
 
+import sys
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -113,13 +114,15 @@ class _Index:
         self.model, self.width = model, width
         self.version = None
         self.keys = []
+        self.key_bytes = 0
         self.positions = {}
         self.arrays = []
 
     def put(self, key, row):
         # Account for Python keys, list/dict slots and positions in the block budget.
-        if key in self.positions or len(key.encode()) > 96:
+        if key in self.positions:
             raise _Uncacheable
+        self.key_bytes += sys.getsizeof(key)
         pos = len(self.keys)
         b, i = divmod(pos, BLOCK)
         if b == len(self.arrays):
@@ -131,6 +134,7 @@ class _Index:
     def remove(self, key):
         if key not in self.positions:
             return
+        self.key_bytes -= sys.getsizeof(key)
         pos = self.positions.pop(key)
         last = self.keys.pop()
         if last != key:
@@ -155,6 +159,11 @@ class _Index:
                         raise ValueError("索引中的向量宽度与群库记录不匹配")
                     self.put(key, np.frombuffer(blob, dtype="<f4"))
         self.version = version
+
+    def metadata(self):
+        return (self.key_bytes + sys.getsizeof(self.positions) + sys.getsizeof(self.keys)
+                + len(self.positions) * sys.getsizeof(0) + sys.getsizeof(self.arrays)
+                + sum(sys.getsizeof(a) - a.nbytes for a in self.arrays))
 
     def batches(self):
         for i, mat in enumerate(self.arrays):
@@ -182,8 +191,8 @@ class VectorCache:
             if not self.busy:
                 self._drop()
 
-    def _reserve(self, rows, width):
-        cost = ((rows + BLOCK - 1) // BLOCK) * BLOCK * (width * 4 + 320)
+    def _reserve(self, rows, width, metadata=0):
+        cost = ((rows + BLOCK - 1) // BLOCK) * BLOCK * width * 4 + metadata
         with self.pool.lock:
             pool = self.pool.entries
             budget = self.pool.limit()
@@ -224,11 +233,14 @@ class VectorCache:
                  AND model=? AND owner_type='message')""", (model,)).fetchone()[0]
         else:
             count = len(self.index.keys) + len(changes - self.index.positions.keys())
-        if not self._reserve(count, width):
+        metadata = self.index.metadata() if self.index else 0
+        if not self._reserve(count, width, metadata):
             raise _Uncacheable
         if self.index is None:
             self.index = _Index(model, width)
         self.index.refresh(db, changes, version)
+        if not self._reserve(len(self.index.keys), width, self.index.metadata()):
+            raise _Uncacheable
 
     @contextmanager
     def read(self, db, model, width):

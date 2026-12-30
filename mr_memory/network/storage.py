@@ -5,7 +5,6 @@ import json
 
 import numpy as np
 
-from .typed import AlignedGraph
 
 SUPPORT = """
 CREATE TABLE IF NOT EXISTS edge_support(
@@ -76,6 +75,8 @@ class AtomicConnection:
 
 
 def opened(db):
+    from .typed import AlignedGraph
+
     return AlignedGraph(AtomicConnection(db))
 
 

@@ -135,8 +135,9 @@ def _terms(values: Iterable[str] | str) -> list[str]:
     return list(dict.fromkeys(str(v).strip() for v in ([values] if isinstance(values, str) else values) if str(v).strip()))
 
 
-def _limit(value: int, maximum: int = 500) -> int:
-    return max(1, min(maximum, int(value)))
+def _limit(value: int) -> int:
+    # Negative LIMIT means "all rows" in SQLite. Zero means the caller requested none.
+    return max(0, int(value))
 
 
 def _serialized(method):
@@ -733,7 +734,7 @@ class Store:
         somebody else and need not quote the hit. Overlapping windows share one
         chronological copy of each original, including generated/sent stages.
         """
-        before, after = max(0, min(40, int(before))), max(0, min(40, int(after)))
+        before, after = _limit(before), _limit(after)
         matches = self.search_messages(**query)
         end_at = query.get("end_at")
         before_time = int(end_at) - 1 if end_at is not None else None
@@ -757,9 +758,9 @@ class Store:
             return []
         bound, params = (" AND sent_at<=?", [int(before_time)]) if before_time is not None else ("", [])
         left = self._rows(f"SELECT * FROM messages WHERE umo=? AND is_deleted=0 AND (sent_at,id)<(?,?){bound} ORDER BY sent_at DESC,id DESC LIMIT ?",
-                         [self.umo, anchor["sent_at"], anchor["id"], *params, max(0, min(100, int(before)))])
+                         [self.umo, anchor["sent_at"], anchor["id"], *params, _limit(before)])
         right = self._rows(f"SELECT * FROM messages WHERE umo=? AND is_deleted=0 AND (sent_at,id)>(?,?){bound} ORDER BY sent_at,id LIMIT ?",
-                          [self.umo, anchor["sent_at"], anchor["id"], *params, max(0, min(100, int(after)))])
+                          [self.umo, anchor["sent_at"], anchor["id"], *params, _limit(after)])
         return [self._message(r) for r in [*reversed(left), dict(anchor), *right]]
 
     @_serialized
