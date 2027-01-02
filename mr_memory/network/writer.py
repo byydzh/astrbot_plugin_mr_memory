@@ -32,14 +32,18 @@ def transaction(store, fn, *args):
 
 def plan(net, store, force, config):
     db = net.db
-    if not force and not work_window(config)["open"]:
+    window = work_window(config)
+    if not force and not window["open"]:
         return {"status": "deferred", "reason": "waiting_window"}
+    cutoff = None if force else window.get("window_start")
+    bound, cutoff_params = (" AND m.sent_at<?", (cutoff,)) if cutoff is not None else ("", ())
     migrate(db)
     work = db.execute("SELECT horizon,started FROM network_work").fetchone()
     if not work:
         count, oldest, horizon = db.execute(
-            """SELECT count(*),min(m.sent_at),max(m.id) FROM messages m JOIN message_processing p
-            ON m.id=p.message_id WHERE m.is_deleted=0 AND p.status<>'DISTILLED'"""
+            f"""SELECT count(*),min(m.sent_at),max(m.id) FROM messages m JOIN message_processing p
+            ON m.id=p.message_id WHERE m.is_deleted=0 AND p.status<>'DISTILLED'{bound}""",
+            cutoff_params,
         ).fetchone()
         if not count:
             return {"status": "idle", "reason": "没有待整理消息"}
@@ -54,12 +58,18 @@ def plan(net, store, force, config):
     else:
         horizon, started = work
     # A failed receipt must not monopolise later work. Resume intact inputs
-    # first, including messages arriving after a failed night's horizon.
+    # first, including messages arriving after a failed night's horizon,
+    # while never pulling in messages sent after the current window started.
     if work and db.execute("""SELECT 1 FROM message_processing p JOIN messages m ON m.id=p.message_id
                                WHERE p.status='FAILED' AND NOT m.is_deleted AND m.id<=? LIMIT 1""",
                            (horizon,)).fetchone():
-        horizon = db.execute("SELECT max(id) FROM messages").fetchone()[0]
-        db.execute("UPDATE network_work SET horizon=?", (horizon,))
+        latest = db.execute(
+            f"SELECT max(id) FROM messages m WHERE m.is_deleted=0{bound}",
+            cutoff_params,
+        ).fetchone()[0]
+        if latest and latest > horizon:
+            horizon = latest
+            db.execute("UPDATE network_work SET horizon=?", (horizon,))
     rows = db.execute(
         """SELECT m.*,
           CASE WHEN p.status='FAILED' THEN p.attempts ELSE 0 END AS failures,

@@ -26,6 +26,7 @@ def work_window(config, now: float | None = None) -> dict:
     opened = (not enabled or start == end or
               (start <= minute < end if start < end else minute >= start or minute < end))
     next_start = None
+    window_start = None
     if not opened:
         day = date(local.tm_year, local.tm_mon, local.tm_mday)
         if minute >= start:
@@ -33,7 +34,12 @@ def work_window(config, now: float | None = None) -> dict:
         # mktime uses the service process's timezone, including the rules on
         # this date; adding a fixed 24 hours would shift windows across DST.
         next_start = time.mktime((day.year, day.month, day.day, start // 60, start % 60, 0, 0, 0, -1))
-    return {"open": opened, "next_start": next_start,
+    elif enabled and start != end:
+        day = date(local.tm_year, local.tm_mon, local.tm_mday)
+        if start > end and minute < end:
+            day -= timedelta(days=1)
+        window_start = time.mktime((day.year, day.month, day.day, start // 60, start % 60, 0, 0, 0, -1))
+    return {"open": opened, "window_start": window_start, "next_start": next_start,
             "start": f"{start // 60:02d}:{start % 60:02d}", "end": f"{end // 60:02d}:{end % 60:02d}",
             "timezone": time.strftime("%Z", local),
             "local_now": time.strftime("%Y-%m-%d %H:%M:%S %z", local)}

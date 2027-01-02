@@ -322,6 +322,55 @@ async def test_bad_packet_cannot_block_another_extraction_or_burn_repeated_repai
 
 
 @pytest.mark.asyncio
+async def test_window_excludes_messages_sent_after_window_start(scope, monkeypatch):
+    append(scope, 1)  # sent_at = 101 (before window_start = 102)
+    append(scope, 2)  # sent_at = 102 (at/after window_start)
+    broken = {"changes": [{"id": "bogus", "basis": []}], "edges": []}
+    plugin = nightly([
+        {"items": [["event", ["u0001"], "before window", [1]]]},
+        broken,
+        broken,
+        {"changes": [], "edges": []},
+        {"items": [["event", ["u0001"], "during window", [1, 2]]]},
+        {"changes": [], "edges": []},
+    ], budget=0)
+    plugin.config.update(
+        learning_window_enabled=True,
+        auto_distillation_min_pending=1,
+        maintenance_interval_seconds=0,
+        background_interval_seconds=60,
+    )
+    monkeypatch.setattr(writer, "work_window", lambda _cfg: {"open": True, "window_start": 102})
+    assert (await writer.consolidate(plugin, scope, False))["phase"] == "extract"
+    with pytest.raises(ValueError, match="unknown address"):
+        await writer.consolidate(plugin, scope, False)
+    # Even while batch 1 is FAILED, messages arriving at/after window_start stay untouched.
+    append(scope, 3)  # sent_at = 103
+    delayed = await writer.consolidate(plugin, scope, False)
+    assert delayed["status"] == "error"
+    assert dict(scope.db.execute("SELECT message_id,status FROM message_processing")) == {
+        1: "FAILED",
+        2: "PENDING",
+        3: "PENDING",
+    }
+    # After batch 1's retry backoff passes, it settles without pulling in window messages.
+    scope.db.execute("UPDATE message_processing SET updated_at=datetime('now','-120 seconds') WHERE message_id=1")
+    scope.db.commit()
+    assert (await writer.consolidate(plugin, scope, False))["phase"] == "integration"
+    assert (await writer.consolidate(plugin, scope, False))["status"] == "idle"
+    assert dict(scope.db.execute("SELECT message_id,status FROM message_processing")) == {
+        1: "DISTILLED",
+        2: "PENDING",
+        3: "PENDING",
+    }
+    # Manual force still consolidates them immediately.
+    assert (await writer.consolidate(plugin, scope, True))["phase"] == "extract"
+    assert (await writer.consolidate(plugin, scope, True))["phase"] == "integration"
+    assert not scope.pending_status()["count"]
+    check_invariants(scope.db)
+
+
+@pytest.mark.asyncio
 async def test_actual_output_truncation_grows_within_configured_room(scope):
     append(scope, 1)
     cutoff = SimpleNamespace(completion_text='{"items":[', usage={"output": 3000},
